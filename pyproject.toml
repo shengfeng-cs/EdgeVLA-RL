@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edgevla-rl"
+version = "0.1.0"
+description = "Single-GPU (RTX 4090D) Flow-Matching VLA Post-Training Lab: RECAP vs. Filtered-BC vs. VLM-Feature DSRL and Edge-Degraded Recovery built on LeRobot + MuJoCo."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "pillow>=10.0",
+    "tqdm>=4.66",
+    "scipy>=1.11",
+    "pyarrow>=15.0",
+    "mujoco>=3.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+edgevla-rl = "edgevla_rl.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["edgevla_rl*"]

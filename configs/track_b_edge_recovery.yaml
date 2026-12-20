@@ -1,0 +1,62 @@
+# Track B: Edge-Degraded VLA Recovery (Directly closes EdgeVLA-Bench bottlenecks)
+# Recovers closed-loop SR & trajectory smoothness lost under aggressive edge constraints:
+#   - Case B1: SmolVLA-450M under heavy visual perturbation (EdgeVLA-Bench baseline: 33.3%) or K=1 (50.0%)
+#   - Case B2: Pi0.5-3.5B under low-bit compression + injected AGX Orin/Orin Nano latency + visual/init shift
+
+experiment:
+  name: "track_b_edge_degraded_recovery"
+  track: "B"
+  seed: 42
+  output_dir: "runs/track_b"
+
+scenarios:
+  b1_smolvla_heavy_ood:
+    model_repo: "lerobot/smolvla_libero"
+    policy_type: "smolvla"
+    suite_name: "libero_10"
+    task_ids: [0, 1, 2, 3, 4]
+    perturbation: "heavy"
+    denoising_steps: 3
+    quant_plan: "mixed_vit16_vlm4_act8"
+    latency_ms: 0.0
+    scheduler_mode: "sync"
+    execution_horizon: 10
+    recovery_methods: ["recap_auto", "feature_dsrl"]
+
+  b2_smolvla_k1_cliff:
+    model_repo: "lerobot/smolvla_libero"
+    policy_type: "smolvla"
+    suite_name: "libero_10"
+    task_ids: [0, 1, 2, 3, 4]
+    perturbation: "none"
+    denoising_steps: 1              # EdgeVLA-Bench showed K=1 cliff (50% SR, jerk spike 0.1478)
+    quant_plan: "mixed_vit16_vlm4_act8"
+    latency_ms: 0.0
+    scheduler_mode: "sync"
+    execution_horizon: 10
+    recovery_methods: ["recap_auto", "feature_dsrl"]
+
+  b3_pi05_edge_stress:
+    model_repo: "lerobot/pi05_libero_finetuned"
+    policy_type: "pi05"
+    suite_name: "libero_10"
+    task_ids: [0, 1, 2]
+    perturbation: "heavy"
+    init_state_noise_std: 0.025     # Geometric initial-state OOD beyond pixel noise
+    denoising_steps: 1
+    quant_plan: "int4_wo_all"
+    latency_ms: 160.0               # Emulated Orin-class inference lag
+    scheduler_mode: "async_rtc"
+    execution_horizon: 10
+    recovery_methods: ["feature_dsrl", "recap_auto"]
+
+evaluation:
+  episodes_per_task: 6              # 5 tasks x 6 seeds = 30 eps/group
+  fixed_seeds_start: 2000
+  report_metrics:
+    - "success_rate"
+    - "wilson_ci_95"
+    - "mean_steps_success"
+    - "mean_jerk"
+    - "mean_stall_steps"
+    - "peak_vram_mb"

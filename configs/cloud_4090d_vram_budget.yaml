@@ -1,0 +1,23 @@
+# Tested RTX 4090D (24 GB VRAM) & AutoDL Data Disk (~90 GB) Budget Reference
+
+gpu:
+  name: "NVIDIA RTX 4090D"
+  vram_gb: 24.0
+  compute_capability: "8.9 (Ada Lovelace)"
+  native_fp8: true
+  native_fp4: false
+
+stage_vram_estimates_gb:
+  rollout_pi05_bf16_compiled_k3: 7.5
+  rollout_pi05_fp8_compiled_k3: 5.4
+  value_net_feature_head: 2.5
+  value_net_small_vlm_lora: 6.5
+  recap_vlm_lora_plus_expert_8bit_adam_gc: 16.5
+  recap_vlm_and_expert_lora_8bit_adam_gc: 12.5
+  recap_expert_only_ablation_8bit_adam_gc: 13.0
+  feature_dsrl_frozen_pi05_plus_sac: 8.5
+
+disk_hygiene:
+  cache_root: ".cache"
+  frame_encoding: "jpeg_q92"        # ~15 KB/frame vs ~196 KB raw RGB (13x smaller -> 500 eps ~3 GB)
+  max_checkpoints_kept: 3

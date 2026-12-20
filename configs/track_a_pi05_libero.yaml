@@ -1,0 +1,124 @@
+# Track A: Single-GPU RTX 4090D Controlled Comparison of Flow-Matching VLA Post-Training
+# Base SFT -> Filtered BC vs. RECAP (Autonomous / Teacher-Intervened) vs. VLM-Feature DSRL
+
+experiment:
+  name: "track_a_pi05_libero10_controlled"
+  track: "A"
+  seed: 42
+  output_dir: "runs/track_a"
+
+env:
+  suite_name: "libero_10"
+  # Start with 1 focal task in Week 1 smoke pass, then expand to 3-5 Goldilocks tasks (25%-60% base SR)
+  task_ids: [0, 1, 2]
+  camera_height: 256
+  camera_width: 256
+  execution_horizon: 10
+  perturbation: "none"
+  init_state_noise_std: 0.0
+  num_workers: 4
+
+policy:
+  # 100% open-source bootstrap (zero personal/real-robot data):
+  #   - Cold-start SFT base: `lerobot/pi05_base` + selective demos from `HuggingFaceVLA/libero`
+  #   - Zero-SFT OOD baseline & Teacher-as-Human supervisor: `lerobot/pi05_libero_finetuned`
+  base_model_repo: "lerobot/pi05_base"
+  model_repo: "lerobot/pi05_libero_finetuned"
+  teacher_repo: "lerobot/pi05_libero_finetuned"
+  policy_type: "pi05"
+  denoising_steps_rollout: 3      # Validated lossless on RTX 4090D (100% SR, 2.4x faster with torch.compile)
+  denoising_steps_eval: 10        # Match standard protocol for final benchmark tables (also log K=3)
+  compile_rollout: true
+  offload_unused_lm_head: true
+
+coldstart_sft:
+  # Stage 1b: 100% open-source low-shot SFT -> controlled 30%-55% SR starting point
+  open_source_dataset: "HuggingFaceVLA/libero"
+  demos_per_task: 3
+  lora_preset: "vlm_lora_plus_expert"
+  lora_rank: 16
+  lora_alpha: 32.0
+  lora_dropout: 0.05
+  lr: 2.0e-5
+  weight_decay: 0.01
+  micro_batch_size: 2
+  grad_accum_steps: 8
+  max_steps: 600
+  use_8bit_adam: true
+  gradient_checkpointing: true
+
+rollout:
+  episodes_per_task_auto: 150
+  episodes_per_task_interv: 100
+  jpeg_quality: 92
+  extract_vlm_features: true      # Cache 2048-d pooled VLM prefix features on-the-fly for V_phi & DSRL
+  intervention:
+    enabled: false
+    stall_window: 20
+    stall_eef_delta_thresh: 0.004
+    value_drop_thresh: 0.18
+    takeover_steps: 25
+
+value_model:
+  num_bins: 201
+  hl_gauss_sigma_bins: 1.5
+  fail_penalty_ratio: 1.0         # C_fail = T_max -> terminal failure return maps to -1.0
+  lookahead_n: 30                 # ~3 execution chunks (at H_exec=10)
+  positive_quantile: 0.35         # Per-task top 35% advantage frames labeled positive (I_t = 1)
+  force_intervention_positive: true
+  hidden_dim: 512
+  num_layers: 3
+  dropout: 0.1
+  val_episode_fraction: 0.2       # Strictly episode-level split (never frame-level!)
+  batch_size: 128
+  lr: 3.0e-4
+  epochs: 25
+  gate_min_spearman: 0.75
+  gate_min_roc_auc: 0.85
+
+recap:
+  lora_preset: "vlm_lora_plus_expert"   # Ensures VLM attends to `Advantage: positive/negative`
+  lora_rank: 16
+  lora_alpha: 32.0
+  lora_dropout: 0.05
+  advantage_dropout: 0.30               # Preserves unconditional branch & enables Condition-Flip
+  lr: 1.5e-5
+  weight_decay: 0.01
+  micro_batch_size: 2
+  grad_accum_steps: 8
+  max_steps: 1500
+  use_8bit_adam: true
+  gradient_checkpointing: true
+  fresh_from_base_each_round: true      # Prevent iterative drift (RECAP Alg. 1)
+  negative_loss_weight: 1.0             # Keep negative samples in Flow Matching loss!
+
+dsrl:
+  # Frozen Pi0.5 + VLM prefix feature projection + low-dim bounded steering noise
+  active_action_dim: 7
+  steer_horizon: 5                      # 5 x 7 = 35-dim latent action (avoids 1,600-dim collapse)
+  noise_clip: 1.5
+  prior_l2_weight: 0.01
+  vlm_proj_dim: 256
+  hidden_dim: 256
+  use_layernorm_critic: true            # Stabilizes offline+online RLPD critic
+  rlpd_offline_ratio: 0.5               # 50% offline demo/rollout + 50% online buffer
+  utd_ratio: 2
+  batch_size: 128
+  actor_lr: 3.0e-4
+  critic_lr: 3.0e-4
+  gamma: 0.99
+  tau: 0.005
+  total_online_episodes: 250
+
+evaluation:
+  episodes_per_task: 10                 # 3 tasks x 10 fixed seeds = 30 eps/group for 95% Wilson CI
+  fixed_seeds_start: 1000
+  save_comparison_gifs: true
+  groups:
+    - "base_sft"
+    - "filtered_bc"
+    - "recap_auto_pos"
+    - "recap_auto_uncond"
+    - "recap_auto_neg"
+    - "recap_interv_pos"
+    - "feature_dsrl"

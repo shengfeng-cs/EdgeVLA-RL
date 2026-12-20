@@ -1,0 +1,10 @@
+.cache/
+.libero/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+runs/
+checkpoints/
+results/
+.pytest_cache/
