@@ -20,7 +20,7 @@ from edgevla_rl.data.open_source_demos import (
     export_open_source_lerobot_demos,
     load_norm_stats,
 )
-from edgevla_rl.envs.libero_env import list_suite_tasks
+from edgevla_rl.envs.libero_env import SUITE_MAX_STEPS, list_suite_tasks
 from edgevla_rl.models.pi05_adapter import Pi05RLAdapter
 
 
@@ -77,6 +77,7 @@ def main() -> None:
             demos_per_task=args.demos_per_task,
             out_dataset_dir=args.demo_dir,
             suite_name=args.suite,
+            max_steps=SUITE_MAX_STEPS.get(args.suite, 520),
         )
         print("Open-source demos exported:", json.dumps(export_info, indent=2), flush=True)
         stats_path = Path(export_info["norm_stats_path"])
