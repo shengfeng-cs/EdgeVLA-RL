@@ -117,12 +117,18 @@ def train_recap_policy(
         negative_loss_weight=cfg.negative_loss_weight,
         seed=cfg.seed,
     )
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
     loader = DataLoader(
         ds,
         batch_size=cfg.micro_batch_size,
         shuffle=True,
         drop_last=len(ds) >= cfg.micro_batch_size,
         num_workers=cfg.num_workers,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=(cfg.num_workers > 0),
         collate_fn=_collate_transitions,
     )
 
@@ -194,6 +200,13 @@ def train_recap_policy(
             }
             with log_file.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
+            rate = step / max(1e-6, entry["elapsed_s"])
+            print(
+                f"[{cfg.mode} {step:4d}/{cfg.max_steps}] loss={entry['loss']:.5f} "
+                f"lr={lr_now:.2e} gnorm={entry['grad_norm']:.2f} "
+                f"vram={peak_mb/1024:.2f}GB ({rate:.2f} step/s)",
+                flush=True,
+            )
 
         if cfg.save_every > 0 and step % cfg.save_every == 0 and step < cfg.max_steps:
             save_trainable_adapter(

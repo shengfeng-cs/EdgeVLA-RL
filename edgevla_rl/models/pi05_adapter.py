@@ -166,6 +166,53 @@ class BaseVLAAdapter(ABC):
         ...
 
 
+def adapt_pi05_config_for_libero(cfg: Any, device: torch.device) -> Any:
+    """Remap generic `lerobot/pi05_base` config (fp32, 32-dim, 3-cam) to LIBERO's exact contract.
+
+    Zero neural network weights change shape because PI05Pytorch internally pads to 32-dim;
+    remapping `input_features`/`output_features` ensures exact 8D state / 7D action quantile
+    normalization, 7-dim flow loss truncation, and BF16 weights (7 GB instead of 14 GB).
+    """
+    from lerobot.configs.types import FeatureType, PolicyFeature  # type: ignore
+
+    cfg.input_features = {
+        "observation.images.image": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 256, 256)),
+        "observation.images.image2": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 256, 256)),
+        "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(8,)),
+    }
+    cfg.output_features = {
+        "action": PolicyFeature(type=FeatureType.ACTION, shape=(7,)),
+    }
+    if hasattr(cfg, "empty_cameras"):
+        cfg.empty_cameras = 1
+    if hasattr(cfg, "dtype") and device.type == "cuda" and torch.cuda.is_bf16_supported():
+        cfg.dtype = "bfloat16"
+    cfg.device = str(device)
+    return cfg
+
+
+def _restore_tied_pi05_embeddings(policy: nn.Module) -> int:
+    """Ensure tied `embed_tokens` matches `lm_head` after `from_pretrained` (safetensors omits tied keys)."""
+    sd = policy.state_dict()
+    pairs = [
+        (
+            "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight",
+            "model.paligemma_with_expert.paligemma.lm_head.weight",
+        ),
+        (
+            "model.paligemma_with_expert.gemma_expert.model.embed_tokens.weight",
+            "model.paligemma_with_expert.gemma_expert.lm_head.weight",
+        ),
+    ]
+    restored = 0
+    with torch.no_grad():
+        for dst_k, src_k in pairs:
+            if dst_k in sd and src_k in sd and sd[dst_k].data_ptr() != sd[src_k].data_ptr():
+                sd[dst_k].copy_(sd[src_k].to(dtype=sd[dst_k].dtype, device=sd[dst_k].device))
+                restored += 1
+    return restored
+
+
 class Pi05RLAdapter(BaseVLAAdapter):
     """Unified LeRobot Pi0.5 / SmolVLA adapter supporting RECAP training, VLM feature hooks & DSRL."""
 
@@ -182,6 +229,7 @@ class Pi05RLAdapter(BaseVLAAdapter):
         merge_adapter: bool = False,
         processor_dir: Optional[str | Path] = None,
         dataset_stats: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
+        libero_contract: bool = False,
     ) -> None:
         self.model_repo = model_repo
         self.policy_type = policy_type
@@ -192,32 +240,47 @@ class Pi05RLAdapter(BaseVLAAdapter):
             else torch.float32
         )
 
-        # Prefer EdgeVLA-Bench's battle-tested loader (handles streaming safetensors + quantization + compile)
-        loaded_via_bench = False
-        try:
-            from edgevla_bench.sim.policy_adapter import load_lerobot_vla  # type: ignore
+        needs_libero_remap = bool(
+            libero_contract
+            or dataset_stats is not None
+            or processor_dir is not None
+            or ("pi05_base" in str(model_repo).lower())
+        )
 
-            bundle = load_lerobot_vla(
-                model_key_or_repo=model_repo,
-                quant_plan_name=quant_plan,
-                policy_type=policy_type,
-                device_str=str(self.device),
-                denoising_steps=denoising_steps,
-                compile_mode=("reduce-overhead" if (compile_denoise and adapter_ckpt is None) else None),
-            )
-            self.policy = bundle.policy
-            self.preprocess = bundle.preprocess
-            self.postprocess = bundle.postprocess
-            self.agent_image_key = bundle.agent_image_key
-            self.wrist_image_key = bundle.wrist_image_key
-            self.state_key = bundle.state_key
-            self.invert_gripper = bundle.invert_gripper
-            loaded_via_bench = True
-        except Exception:
-            pass
+        # Prefer EdgeVLA-Bench's battle-tested loader for already-LIBERO-formatted checkpoints & quantization
+        loaded_via_bench = False
+        if not needs_libero_remap:
+            try:
+                from edgevla_bench.sim.policy_adapter import load_lerobot_vla  # type: ignore
+
+                bundle = load_lerobot_vla(
+                    model_key_or_repo=model_repo,
+                    quant_plan_name=quant_plan,
+                    policy_type=policy_type,
+                    device_str=str(self.device),
+                    denoising_steps=denoising_steps,
+                    compile_mode=("reduce-overhead" if (compile_denoise and adapter_ckpt is None) else None),
+                )
+                self.policy = bundle.policy
+                self.preprocess = bundle.preprocess
+                self.postprocess = bundle.postprocess
+                self.agent_image_key = bundle.agent_image_key
+                self.wrist_image_key = bundle.wrist_image_key
+                self.state_key = bundle.state_key
+                self.invert_gripper = bundle.invert_gripper
+                loaded_via_bench = True
+            except Exception:
+                pass
 
         if not loaded_via_bench:
-            self._load_standalone(model_repo, policy_type, denoising_steps, compile_denoise and adapter_ckpt is None)
+            self._load_standalone(
+                model_repo,
+                policy_type,
+                denoising_steps,
+                compile_denoise and adapter_ckpt is None,
+                remap_for_libero=needs_libero_remap,
+                quant_plan=quant_plan,
+            )
 
         # Override pre/post-processors with open-source LIBERO q01/q99 stats (essential for `lerobot/pi05_base`!)
         if dataset_stats is not None:
@@ -245,6 +308,8 @@ class Pi05RLAdapter(BaseVLAAdapter):
         policy_type: str,
         denoising_steps: Optional[int],
         compile_denoise: bool,
+        remap_for_libero: bool = False,
+        quant_plan: str = "bf16",
     ) -> None:
         from lerobot.configs.policies import PreTrainedConfig  # type: ignore
         from lerobot.policies.factory import make_pre_post_processors  # type: ignore
@@ -266,17 +331,36 @@ class Pi05RLAdapter(BaseVLAAdapter):
                 cfg.num_inference_steps = int(denoising_steps)
             elif hasattr(cfg, "num_steps"):
                 cfg.num_steps = int(denoising_steps)
-        cfg.device = str(self.device)
+        if remap_for_libero and policy_type == "pi05":
+            adapt_pi05_config_for_libero(cfg, self.device)
+        else:
+            cfg.device = str(self.device)
 
-        self.policy = PolicyCls.from_pretrained(model_repo, config=cfg).to(self.device)
-        try:
-            self.preprocess, self.postprocess = make_pre_post_processors(
-                self.policy.config,
-                pretrained_path=model_repo,
-                preprocessor_overrides={"device_processor": {"device": str(self.device)}},
-            )
-        except TypeError:
-            self.preprocess, self.postprocess = make_pre_post_processors(self.policy.config, pretrained_path=model_repo)
+        self.policy = PolicyCls.from_pretrained(model_repo, config=cfg, strict=False)
+        if policy_type == "pi05":
+            _restore_tied_pi05_embeddings(self.policy)
+        self.policy = self.policy.to(self.device)
+
+        if quant_plan != "bf16":
+            try:
+                from edgevla_bench.quant.engine import apply_quantization  # type: ignore
+                from edgevla_bench.quant.schemes import PRESET_QUANT_PLANS  # type: ignore
+
+                apply_quantization(self.policy, PRESET_QUANT_PLANS[quant_plan], compute_dtype=self.compute_dtype)
+            except Exception as exc:
+                print(f"[WARN] Quantization plan '{quant_plan}' skipped: {exc}", flush=True)
+
+        self.preprocess = None
+        self.postprocess = None
+        if not remap_for_libero:
+            try:
+                self.preprocess, self.postprocess = make_pre_post_processors(
+                    self.policy.config,
+                    pretrained_path=model_repo,
+                    preprocessor_overrides={"device_processor": {"device": str(self.device)}},
+                )
+            except TypeError:
+                self.preprocess, self.postprocess = make_pre_post_processors(self.policy.config, pretrained_path=model_repo)
 
         in_feats = getattr(self.policy.config, "input_features", {}) or {}
         self.agent_image_key, self.wrist_image_key = _select_image_keys(in_feats)

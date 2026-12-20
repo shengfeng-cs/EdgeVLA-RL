@@ -51,42 +51,55 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("runs/track_a/coldstart_sft"))
     parser.add_argument("--max-steps", type=int, default=600)
     parser.add_argument("--save-every", type=int, default=200)
+    parser.add_argument("--micro-batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum-steps", type=int, default=4)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--skip-export", action="store_true", help="Reuse already exported open-source demos in --demo-dir")
     parser.add_argument("--lr", type=float, default=2.0e-5)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    task_substrings: List[str]
-    if args.task_match:
-        task_substrings = list(args.task_match)
+    if args.skip_export and (args.demo_dir / "libero_norm_stats.pt").is_file():
+        stats_path = args.demo_dir / "libero_norm_stats.pt"
+        print(f"Reusing existing open-source demos & stats in {args.demo_dir}", flush=True)
     else:
-        suite_tasks = list_suite_tasks(args.suite)
-        task_substrings = [suite_tasks[tid]["language"] for tid in args.task_ids]
+        task_substrings: List[str]
+        if args.task_match:
+            task_substrings = list(args.task_match)
+        else:
+            suite_tasks = list_suite_tasks(args.suite)
+            task_substrings = [suite_tasks[tid]["language"] for tid in args.task_ids]
 
-    export_info = export_open_source_lerobot_demos(
-        hf_dataset_repo=args.hf_dataset,
-        task_substrings=task_substrings,
-        task_ids=args.task_ids,
-        demos_per_task=args.demos_per_task,
-        out_dataset_dir=args.demo_dir,
-        suite_name=args.suite,
-    )
-    print("Open-source demos exported:", json.dumps(export_info, indent=2))
+        export_info = export_open_source_lerobot_demos(
+            hf_dataset_repo=args.hf_dataset,
+            task_substrings=task_substrings,
+            task_ids=args.task_ids,
+            demos_per_task=args.demos_per_task,
+            out_dataset_dir=args.demo_dir,
+            suite_name=args.suite,
+        )
+        print("Open-source demos exported:", json.dumps(export_info, indent=2), flush=True)
+        stats_path = Path(export_info["norm_stats_path"])
 
-    norm_stats = load_norm_stats(export_info["norm_stats_path"])
+    norm_stats = load_norm_stats(stats_path)
     adapter = Pi05RLAdapter(
         model_repo=args.model_repo,
         policy_type=args.policy_type,
         compile_denoise=False,
         offload_lm_head=True,
         dataset_stats=norm_stats,
+        libero_contract=True,
     )
     proc_dir = adapter.save_processors(args.out_dir / "processor", dataset_stats=norm_stats)
-    print(f"Saved LIBERO q01/q99 processor -> {proc_dir}")
+    print(f"Saved LIBERO q01/q99 processor -> {proc_dir}", flush=True)
 
     cfg = RecapTrainConfig(
         mode="sft",
         lora_preset=args.lora_preset,
         lr=args.lr,
+        micro_batch_size=args.micro_batch_size,
+        grad_accum_steps=args.grad_accum_steps,
+        num_workers=args.num_workers,
         max_steps=args.max_steps,
         save_every=args.save_every,
         seed=args.seed,

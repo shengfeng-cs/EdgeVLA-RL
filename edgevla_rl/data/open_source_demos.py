@@ -32,6 +32,12 @@ def _extract_episode_task_text(ep_row: Dict[str, Any]) -> str:
     return str(tasks)
 
 
+def _norm_text(s: str) -> str:
+    import re
+
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
 def select_episode_ids_from_metadata(
     episodes_meta: Iterable[Dict[str, Any]],
     task_substrings: Sequence[str],
@@ -50,6 +56,7 @@ def select_episode_ids_from_metadata(
     if len(tids) != len(task_substrings):
         raise ValueError("task_id_map must match length of task_substrings")
 
+    norm_subs = [_norm_text(s) for s in task_substrings]
     counts: Dict[int, int] = {tid: 0 for tid in tids}
     selected: List[int] = []
     ep_to_tid: Dict[int, int] = {}
@@ -58,9 +65,9 @@ def select_episode_ids_from_metadata(
         if all(c >= demos_per_task for c in counts.values()):
             break
         ep_idx = int(row["episode_index"])
-        text = _extract_episode_task_text(row).lower()
-        for sub, tid in zip(task_substrings, tids, strict=True):
-            if counts[tid] < demos_per_task and sub.lower() in text:
+        text = _norm_text(_extract_episode_task_text(row))
+        for sub, tid in zip(norm_subs, tids, strict=True):
+            if counts[tid] < demos_per_task and sub and (sub in text or text in sub):
                 selected.append(ep_idx)
                 ep_to_tid[ep_idx] = tid
                 counts[tid] += 1
@@ -201,10 +208,19 @@ def export_open_source_lerobot_demos(
             ag_key = next((k for k in vis_keys if k != wr_key), vis_keys[0])
             wr_key = wr_key or ag_key
 
-            ag_t = item[ag_key]
-            wr_t = item[wr_key]
-            ag = (ag_t.permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8) if ag_t.shape[0] == 3 else ag_t.numpy().astype(np.uint8)
-            wr = (wr_t.permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8) if wr_t.shape[0] == 3 else wr_t.numpy().astype(np.uint8)
+            def _to_uint8_hwc(val: Any) -> np.ndarray:
+                if isinstance(val, torch.Tensor):
+                    arr = val.detach().cpu().numpy()
+                    if arr.ndim == 3 and arr.shape[0] == 3:
+                        arr = np.transpose(arr, (1, 2, 0))
+                    if arr.dtype != np.uint8:
+                        arr = (arr * 255.0 if arr.max() <= 1.0 else arr).clip(0, 255).astype(np.uint8)
+                    return np.ascontiguousarray(arr)
+                arr = np.array(val, dtype=np.uint8, copy=True)
+                return np.ascontiguousarray(arr)
+
+            ag = _to_uint8_hwc(item[ag_key])
+            wr = _to_uint8_hwc(item[wr_key])
             st = item["observation.state"].numpy().astype(np.float32)
             act = item["action"].numpy().astype(np.float32)[:7]
 
