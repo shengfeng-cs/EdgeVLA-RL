@@ -28,9 +28,11 @@ def main() -> None:
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--advantage-dropout", type=float, default=0.30)
     parser.add_argument("--lr", type=float, default=1.5e-5)
-    parser.add_argument("--micro-batch-size", type=int, default=2)
-    parser.add_argument("--grad-accum-steps", type=int, default=8)
-    parser.add_argument("--max-steps", type=int, default=1500)
+    parser.add_argument("--micro-batch-size", type=int, default=8)
+    parser.add_argument("--grad-accum-steps", type=int, default=2)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--max-steps", type=int, default=1200)
+    parser.add_argument("--save-every", type=int, default=0)
     parser.add_argument("--no-8bit-adam", action="store_true")
     parser.add_argument("--no-grad-ckpt", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -51,7 +53,9 @@ def main() -> None:
         lr=args.lr,
         micro_batch_size=args.micro_batch_size,
         grad_accum_steps=args.grad_accum_steps,
+        num_workers=args.num_workers,
         max_steps=args.max_steps,
+        save_every=args.save_every,
         use_8bit_adam=not args.no_8bit_adam,
         gradient_checkpointing=not args.no_grad_ckpt,
         seed=args.seed,

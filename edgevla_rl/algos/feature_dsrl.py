@@ -454,6 +454,7 @@ def train_feature_dsrl(
 
     envs = [LiberoRLEnv(ec) for ec in env_configs]
     log_path = out / "dsrl_train_log.jsonl"
+    log_path.write_text("", encoding="utf-8")
     recent_success: List[int] = []
     t_start = time.perf_counter()
 
@@ -549,6 +550,17 @@ def train_feature_dsrl(
             }
             with log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
+
+            if ep == 1 or ep % 25 == 0 or ep == cfg.total_online_episodes:
+                q_val = last_metrics.get("q_mean", float("nan"))
+                z_val = last_metrics.get("z_norm", float("nan"))
+                print(
+                    f"[DSRL {ep:3d}/{cfg.total_online_episodes}] task={env.config.task_id} "
+                    f"succ={int(ep_success)} roll20_sr={win_sr*100:.1f}% "
+                    f"buf={len(online_buf)}/{len(offline_buf)} "
+                    f"q={q_val:.3f} |z|={z_val:.2f} elapsed={entry['elapsed_s']:.1f}s",
+                    flush=True,
+                )
 
             if ep % 50 == 0:
                 agent.save(out / f"dsrl_ep_{ep:04d}.pt", extra_meta={"episode": ep, "rolling20_sr": win_sr})

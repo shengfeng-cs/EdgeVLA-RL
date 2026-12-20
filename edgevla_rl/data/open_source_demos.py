@@ -379,7 +379,7 @@ def merge_open_source_demos_into_dataset(
     demo_dir: Path | str,
     target_dir: Path | str,
     adapter: Optional[Any] = None,
-    batch_size: int = 16,
+    batch_size: int = 8,
 ) -> int:
     """Copy open-source demo episodes (D_0) into a rollout dataset and optionally extract VLM features."""
     from edgevla_rl.envs.libero_env import FormattedObs
