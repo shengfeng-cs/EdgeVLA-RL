@@ -61,6 +61,9 @@ def configure_runtime_caches(cache_root: Path | None = None) -> Path:
     os.environ.setdefault("MPLCONFIGDIR", str(subdirs["mpl"]))
     os.environ.setdefault("PIP_CACHE_DIR", str(subdirs["pip"]))
     os.environ.setdefault("LIBERO_CONFIG_PATH", str(subdirs["libero_cfg"]))
+    lerobot_dir = root / "lerobot"
+    lerobot_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("HF_LEROBOT_HOME", str(lerobot_dir))
 
     if sys.platform != "win32":
         os.environ.setdefault("MUJOCO_GL", "egl")

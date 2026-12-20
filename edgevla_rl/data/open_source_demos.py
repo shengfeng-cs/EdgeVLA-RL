@@ -141,6 +141,30 @@ def _iter_episodes_meta_rows(meta_episodes: Any) -> List[Dict[str, Any]]:
     return [dict(meta_episodes[i]) for i in range(len(meta_episodes))]
 
 
+def _decode_parquet_image(val: Any) -> np.ndarray:
+    """Decode a LeRobot v3 Parquet image cell (`{'bytes': b'...', 'path': ...}`, bytes, PIL, or array)."""
+    import io
+    from PIL import Image
+
+    if isinstance(val, dict):
+        raw_bytes = val.get("bytes")
+        if raw_bytes is not None:
+            return np.array(Image.open(io.BytesIO(raw_bytes)).convert("RGB"), dtype=np.uint8, copy=True)
+        path = val.get("path")
+        if path:
+            return np.array(Image.open(path).convert("RGB"), dtype=np.uint8, copy=True)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return np.array(Image.open(io.BytesIO(bytes(val))).convert("RGB"), dtype=np.uint8, copy=True)
+    if isinstance(val, torch.Tensor):
+        arr = val.detach().cpu().numpy()
+        if arr.ndim == 3 and arr.shape[0] == 3:
+            arr = np.transpose(arr, (1, 2, 0))
+        if arr.dtype != np.uint8:
+            arr = (arr * 255.0 if arr.max() <= 1.0 else arr).clip(0, 255).astype(np.uint8)
+        return np.ascontiguousarray(arr)
+    return np.ascontiguousarray(np.array(val, dtype=np.uint8, copy=True))
+
+
 def export_open_source_lerobot_demos(
     hf_dataset_repo: str = DEFAULT_OPEN_SOURCE_LIBERO_DATASET,
     task_substrings: Sequence[str] = (),
@@ -150,15 +174,38 @@ def export_open_source_lerobot_demos(
     suite_name: str = "libero_10",
     max_steps: int = 520,
 ) -> Dict[str, Any]:
-    """Selectively download low-shot open-source LIBERO demos from HuggingFace into EdgeVLA-RL format."""
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata  # type: ignore
+    """Selectively download low-shot open-source LIBERO demos using pure PyArrow + huggingface_hub.
+
+    Bypasses `datasets.Dataset.from_parquet` (`Feature type 'List' not found` mismatch on LeRobot v3
+    Parquet files) and downloads ONLY the minimal data parquet shard(s) containing the selected episodes.
+    """
+    from huggingface_hub import hf_hub_download, snapshot_download  # type: ignore
+    import pyarrow.parquet as pq
 
     out_dir = Path(out_dataset_dir)
-    meta = LeRobotDatasetMetadata(hf_dataset_repo)
-    ep_rows = _iter_episodes_meta_rows(meta.episodes)
+    meta_root = Path(
+        snapshot_download(
+            repo_id=hf_dataset_repo,
+            repo_type="dataset",
+            allow_patterns=["meta/*"],
+        )
+    )
+    meta_dir = meta_root / "meta"
+    info_json = json.loads((meta_dir / "info.json").read_text(encoding="utf-8"))
+    raw_stats = json.loads((meta_dir / "stats.json").read_text(encoding="utf-8")) if (meta_dir / "stats.json").is_file() else {}
+    data_path_tpl = str(info_json.get("data_path", "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"))
+
+    ep_files = sorted((meta_dir / "episodes").rglob("*.parquet"))
+    if not ep_files:
+        raise FileNotFoundError(f"No episode metadata parquet files found in {meta_dir / 'episodes'}")
+
+    ep_rows: List[Dict[str, Any]] = []
+    for ef in ep_files:
+        tbl = pq.read_table(ef)
+        keep_cols = [c for c in ("episode_index", "data/chunk_index", "data/file_index", "tasks", "length") if c in tbl.column_names]
+        ep_rows.extend(tbl.select(keep_cols).to_pylist())
 
     if not task_substrings:
-        # Fallback: take first `demos_per_task` episodes of first 3 unique tasks
         seen_tasks: List[str] = []
         for r in ep_rows:
             t = _extract_episode_task_text(r).strip()
@@ -177,53 +224,54 @@ def export_open_source_lerobot_demos(
     if not selected_ep_ids:
         raise RuntimeError(f"No episodes in '{hf_dataset_repo}' matched task substrings: {list(task_substrings)}")
 
-    # Selective download: ONLY pulls the selected episode files, not all 1,693 episodes!
-    ds = LeRobotDataset(hf_dataset_repo, episodes=selected_ep_ids)
+    selected_set = set(selected_ep_ids)
+    ep_meta_by_id = {int(r["episode_index"]): r for r in ep_rows if int(r["episode_index"]) in selected_set}
+
+    # Find only the distinct parquet data shards required by our selected episodes
+    needed_shards = sorted(
+        {
+            (int(ep_meta_by_id[eid].get("data/chunk_index", 0)), int(ep_meta_by_id[eid].get("data/file_index", 0)))
+            for eid in selected_ep_ids
+        }
+    )
+
+    frames_by_ep: Dict[int, List[Dict[str, Any]]] = {eid: [] for eid in selected_ep_ids}
+    for chunk_idx, file_idx in needed_shards:
+        rel_path = data_path_tpl.format(chunk_index=chunk_idx, file_index=file_idx)
+        local_pq = Path(hf_hub_download(repo_id=hf_dataset_repo, repo_type="dataset", filename=rel_path))
+        tbl = pq.read_table(local_pq)
+        ep_col = tbl["episode_index"].to_pylist()
+        match_indices = [i for i, v in enumerate(ep_col) if int(v) in selected_set]
+        if not match_indices:
+            continue
+        sub_tbl = tbl.take(match_indices)
+        for row in sub_tbl.to_pylist():
+            frames_by_ep[int(row["episode_index"])].append(row)
+
     writer = RolloutDatasetWriter(out_dir, jpeg_quality=92, fail_penalty_ratio=1.0)
-
-    # Group downloaded frame indices by source episode_index
-    ep_to_frames: Dict[int, List[int]] = {}
-    hf_ep_col = ds.hf_dataset["episode_index"]
-    for idx, eid in enumerate(hf_ep_col):
-        ep_to_frames.setdefault(int(eid), []).append(idx)
-
     all_states: List[np.ndarray] = []
     all_actions: List[np.ndarray] = []
     per_tid_written: Dict[int, int] = {}
 
     for src_eid in selected_ep_ids:
-        frame_idxs = ep_to_frames.get(src_eid, [])
-        if not frame_idxs:
+        rows = frames_by_ep.get(src_eid, [])
+        if not rows:
             continue
+        rows.sort(key=lambda x: int(x.get("frame_index", 0)))
         target_tid = ep_to_tid[src_eid]
+        task_text = _extract_episode_task_text(ep_meta_by_id[src_eid]).strip()
+
+        vis_keys = [k for k in rows[0].keys() if "image" in k.lower()]
+        wr_key = next((k for k in vis_keys if any(w in k.lower() for w in ("wrist", "hand", "image2"))), None)
+        ag_key = next((k for k in vis_keys if k != wr_key), vis_keys[0])
+        wr_key = wr_key or ag_key
+
         transitions: List[CollectedTransition] = []
-        task_text = ""
-
-        for fi in frame_idxs:
-            item = ds[fi]
-            if not task_text:
-                task_text = str(item.get("task", ""))
-            vis_keys = [k for k in item.keys() if "image" in k.lower()]
-            wr_key = next((k for k in vis_keys if any(w in k.lower() for w in ("wrist", "hand", "image2"))), None)
-            ag_key = next((k for k in vis_keys if k != wr_key), vis_keys[0])
-            wr_key = wr_key or ag_key
-
-            def _to_uint8_hwc(val: Any) -> np.ndarray:
-                if isinstance(val, torch.Tensor):
-                    arr = val.detach().cpu().numpy()
-                    if arr.ndim == 3 and arr.shape[0] == 3:
-                        arr = np.transpose(arr, (1, 2, 0))
-                    if arr.dtype != np.uint8:
-                        arr = (arr * 255.0 if arr.max() <= 1.0 else arr).clip(0, 255).astype(np.uint8)
-                    return np.ascontiguousarray(arr)
-                arr = np.array(val, dtype=np.uint8, copy=True)
-                return np.ascontiguousarray(arr)
-
-            ag = _to_uint8_hwc(item[ag_key])
-            wr = _to_uint8_hwc(item[wr_key])
-            st = item["observation.state"].numpy().astype(np.float32)
-            act = item["action"].numpy().astype(np.float32)[:7]
-
+        for r in rows:
+            ag = _decode_parquet_image(r[ag_key])
+            wr = _decode_parquet_image(r[wr_key])
+            st = np.asarray(r["observation.state"], dtype=np.float32)
+            act = np.asarray(r["action"], dtype=np.float32)[:7]
             all_states.append(st)
             all_actions.append(act)
             transitions.append(
@@ -256,15 +304,15 @@ def export_open_source_lerobot_demos(
     manifest = writer.flush()
     verify_dataset_integrity(out_dir)
 
-    # Derive full LIBERO q01/q99 stats (preferring full 1,693-ep meta.stats over tiny low-shot subset)
     norm_stats = ensure_quantile_stats(
-        meta.stats,
+        raw_stats,
         states_sample=np.stack(all_states, axis=0) if all_states else None,
         actions_sample=np.stack(all_actions, axis=0) if all_actions else None,
     )
     stats_path = save_norm_stats(norm_stats, out_dir)
     return {
         "hf_dataset_repo": hf_dataset_repo,
+        "downloaded_shards": len(needed_shards),
         "selected_source_episodes": selected_ep_ids,
         "per_task_episodes": {str(k): v for k, v in sorted(per_tid_written.items())},
         "norm_stats_path": str(stats_path),
