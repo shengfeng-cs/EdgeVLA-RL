@@ -371,8 +371,77 @@ class Pi05RLAdapter(BaseVLAAdapter):
         if compile_denoise and self.device.type == "cuda":
             self._try_compile_denoise()
 
+    def _resolve_paligemma_tokenizer_path(self) -> str:
+        """Prefer local cached PaliGemma tokenizer over gated HuggingFace `google/paligemma-3b-pt-224`."""
+        import os
+
+        env_tok = os.environ.get("EDGEVLA_PALIGEMMA_TOKENIZER")
+        candidates = [
+            Path(env_tok) if env_tok else None,
+            Path(self.model_repo) / "tokenizer",
+            Path(__file__).resolve().parents[2] / "checkpoints" / "pi05_base" / "tokenizer",
+            Path(__file__).resolve().parents[3] / "EdgeVLA-Bench" / "checkpoints" / "pi05_libero" / "tokenizer",
+        ]
+        for c in candidates:
+            if c is not None and c.is_dir():
+                return str(c)
+        return "google/paligemma-3b-pt-224"
+
     def _rebuild_processors_from_stats(self, dataset_stats: Dict[str, Dict[str, torch.Tensor]]) -> None:
         """Build Pi0.5/LeRobot pre & post processors using explicit open-source dataset q01/q99 stats."""
+        if self.policy_type == "pi05":
+            from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep  # type: ignore
+            from lerobot.processor import (  # type: ignore
+                AddBatchDimensionProcessorStep,
+                DeviceProcessorStep,
+                NormalizerProcessorStep,
+                PolicyProcessorPipeline,
+                RenameObservationsProcessorStep,
+                TokenizerProcessorStep,
+                UnnormalizerProcessorStep,
+            )
+            from lerobot.processor.converters import policy_action_to_transition, transition_to_policy_action  # type: ignore
+            from lerobot.utils.constants import (  # type: ignore
+                POLICY_POSTPROCESSOR_DEFAULT_NAME,
+                POLICY_PREPROCESSOR_DEFAULT_NAME,
+            )
+
+            cfg = self.policy.config
+            tok_path = self._resolve_paligemma_tokenizer_path()
+            input_steps = [
+                RenameObservationsProcessorStep(rename_map={}),
+                AddBatchDimensionProcessorStep(),
+                NormalizerProcessorStep(
+                    features={**cfg.input_features, **cfg.output_features},
+                    norm_map=cfg.normalization_mapping,
+                    stats=dataset_stats,
+                ),
+                Pi05PrepareStateTokenizerProcessorStep(max_state_dim=cfg.max_state_dim),
+                TokenizerProcessorStep(
+                    tokenizer_name=tok_path,
+                    max_length=cfg.tokenizer_max_length,
+                    padding_side="right",
+                    padding="max_length",
+                ),
+                DeviceProcessorStep(device=str(self.device)),
+            ]
+            output_steps = [
+                UnnormalizerProcessorStep(
+                    features=cfg.output_features,
+                    norm_map=cfg.normalization_mapping,
+                    stats=dataset_stats,
+                ),
+                DeviceProcessorStep(device="cpu"),
+            ]
+            self.preprocess = PolicyProcessorPipeline(steps=input_steps, name=POLICY_PREPROCESSOR_DEFAULT_NAME)
+            self.postprocess = PolicyProcessorPipeline(
+                steps=output_steps,
+                name=POLICY_POSTPROCESSOR_DEFAULT_NAME,
+                to_transition=policy_action_to_transition,
+                to_output=transition_to_policy_action,
+            )
+            return
+
         from lerobot.policies.factory import make_pre_post_processors  # type: ignore
 
         try:

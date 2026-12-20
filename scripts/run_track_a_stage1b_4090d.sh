@@ -142,6 +142,10 @@ done
 
 echo "=== [2/2] Export 9 open-source LIBERO demos + run Stage 1b Cold-Start SFT ==="
 cd "${REPO_ROOT}"
+EXTRA_FLAGS=""
+if [ -f "runs/track_a/open_source_demos/libero_norm_stats.pt" ]; then
+  EXTRA_FLAGS="--skip-export"
+fi
 python -u scripts/stage1b_coldstart_sft.py \
   --hf-dataset HuggingFaceVLA/libero \
   --suite libero_10 --task-ids 0 1 2 --demos-per-task 3 \
@@ -149,6 +153,6 @@ python -u scripts/stage1b_coldstart_sft.py \
   --demo-dir runs/track_a/open_source_demos \
   --out-dir runs/track_a/coldstart_sft \
   --micro-batch-size 4 --grad-accum-steps 4 --num-workers 4 \
-  --max-steps 600 --save-every 200
+  --max-steps 600 --save-every 200 ${EXTRA_FLAGS}
 
 echo "=== STAGE1B_COMPLETE ==="
