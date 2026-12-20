@@ -72,4 +72,8 @@ def configure_runtime_caches(cache_root: Path | None = None) -> Path:
     else:
         os.environ.setdefault("MUJOCO_GL", "glfw")
 
+    if os.environ.get("HF_ENDPOINT"):
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+
     return root

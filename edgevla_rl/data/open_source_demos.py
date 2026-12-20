@@ -227,26 +227,81 @@ def export_open_source_lerobot_demos(
     selected_set = set(selected_ep_ids)
     ep_meta_by_id = {int(r["episode_index"]): r for r in ep_rows if int(r["episode_index"]) in selected_set}
 
-    # Find only the distinct parquet data shards required by our selected episodes
-    needed_shards = sorted(
-        {
-            (int(ep_meta_by_id[eid].get("data/chunk_index", 0)), int(ep_meta_by_id[eid].get("data/file_index", 0)))
-            for eid in selected_ep_ids
-        }
-    )
+    # Build complete sorted list of data parquet shards in repo (guards against stale `data/file_index` in v3 meta)
+    from huggingface_hub import HfApi  # type: ignore
+
+    repo_files = HfApi().list_repo_files(repo_id=hf_dataset_repo, repo_type="dataset")
+    all_data_shards = sorted(f for f in repo_files if f.startswith("data/") and f.endswith(".parquet"))
+    if not all_data_shards:
+        needed_pairs = sorted(
+            {
+                (int(ep_meta_by_id[eid].get("data/chunk_index", 0)), int(ep_meta_by_id[eid].get("data/file_index", 0)))
+                for eid in selected_ep_ids
+            }
+        )
+        all_data_shards = [data_path_tpl.format(chunk_index=c, file_index=f) for c, f in needed_pairs]
 
     frames_by_ep: Dict[int, List[Dict[str, Any]]] = {eid: [] for eid in selected_ep_ids}
-    for chunk_idx, file_idx in needed_shards:
-        rel_path = data_path_tpl.format(chunk_index=chunk_idx, file_index=file_idx)
+    scanned_shards: set[str] = set()
+    shard_ep_bounds: Dict[int, Tuple[int, int]] = {}  # shard_pos -> (min_ep, max_ep)
+
+    def _scan_shard_at(shard_pos: int) -> Tuple[int, int]:
+        rel_path = all_data_shards[shard_pos]
+        if shard_pos in shard_ep_bounds:
+            return shard_ep_bounds[shard_pos]
+        scanned_shards.add(rel_path)
         local_pq = Path(hf_hub_download(repo_id=hf_dataset_repo, repo_type="dataset", filename=rel_path))
         tbl = pq.read_table(local_pq)
         ep_col = tbl["episode_index"].to_pylist()
+        lo_ep, hi_ep = int(min(ep_col)), int(max(ep_col))
+        shard_ep_bounds[shard_pos] = (lo_ep, hi_ep)
         match_indices = [i for i, v in enumerate(ep_col) if int(v) in selected_set]
-        if not match_indices:
+        if match_indices:
+            sub_tbl = tbl.take(match_indices)
+            for row in sub_tbl.to_pylist():
+                frames_by_ep[int(row["episode_index"])].append(row)
+        return lo_ep, hi_ep
+
+    # Interpolated + binary search over sorted parquet shards (avoids downloading mid=300 when target_ep <= 40)
+    n_shards = len(all_data_shards)
+    total_eps_meta = max(1, len(ep_rows))
+    for target_ep in selected_ep_ids:
+        if frames_by_ep[target_ep]:
             continue
-        sub_tbl = tbl.take(match_indices)
-        for row in sub_tbl.to_pylist():
-            frames_by_ep[int(row["episode_index"])].append(row)
+        # Tighten [lo, hi] using already-known shard bounds
+        lo, hi = 0, n_shards - 1
+        for pos, (mn, mx) in shard_ep_bounds.items():
+            if mx < target_ep:
+                lo = max(lo, pos + 1)
+            elif mn > target_ep:
+                hi = min(hi, pos - 1)
+
+        first_guess = min(hi, max(lo, int(round(target_ep * n_shards / float(total_eps_meta)))))
+        used_guess = False
+        found_pos = None
+        while lo <= hi:
+            mid = first_guess if not used_guess else (lo + hi) // 2
+            used_guess = True
+            min_ep, max_ep = _scan_shard_at(mid)
+            if target_ep < min_ep:
+                hi = mid - 1
+            elif target_ep > max_ep:
+                lo = mid + 1
+            else:
+                found_pos = mid
+                # Handle episodes split across adjacent shard boundaries
+                if target_ep == min_ep and mid > 0:
+                    _scan_shard_at(mid - 1)
+                if target_ep == max_ep and mid + 1 < n_shards:
+                    _scan_shard_at(mid + 1)
+                break
+        if found_pos is None and lo < n_shards:
+            _scan_shard_at(lo)
+
+    missing_eps = [eid for eid in selected_ep_ids if not frames_by_ep[eid]]
+    if missing_eps:
+        raise RuntimeError(f"Failed to locate episodes {missing_eps} across {n_shards} shards in '{hf_dataset_repo}'")
+    needed_shards = sorted(scanned_shards)
 
     writer = RolloutDatasetWriter(out_dir, jpeg_quality=92, fail_penalty_ratio=1.0)
     all_states: List[np.ndarray] = []
