@@ -116,11 +116,18 @@ class InterventionMonitor:
 
 
 def _env_worker_loop(conn: Any, env_cfg_dict: Dict[str, Any]) -> None:
-    """Isolated CPU/EGL MuJoCo worker loop. Never touches CUDA."""
+    """Isolated CPU/EGL MuJoCo worker loop. Never imports PyTorch CUDA, while keeping GPU visible to EGL."""
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    # Note: do NOT set CUDA_VISIBLE_DEVICES="" — robosuite's egl_context.py splits it with int(x)
+    # and requires a valid GPU index for headless EGL rendering.
+    if os.environ.get("CUDA_VISIBLE_DEVICES", None) == "":
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+    if os.name != "nt":
+        os.environ.setdefault("MUJOCO_GL", "egl")
+        os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
+        os.environ.setdefault("MUJOCO_EGL_DEVICE_ID", "0")
 
     env_cfg = EnvConditionConfig(**env_cfg_dict)
     env = LiberoRLEnv(env_cfg)

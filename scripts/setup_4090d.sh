@@ -14,6 +14,13 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+# Auto-activate sibling EdgeVLA-Bench .venv when present and no virtualenv is currently active
+if [ -z "${VIRTUAL_ENV:-}" ] && [ -f "$REPO_ROOT/../EdgeVLA-Bench/.venv/bin/activate" ]; then
+  echo "Auto-activating sibling EdgeVLA-Bench virtualenv: $REPO_ROOT/../EdgeVLA-Bench/.venv"
+  # shellcheck disable=SC1091
+  source "$REPO_ROOT/../EdgeVLA-Bench/.venv/bin/activate"
+fi
+
 echo "=== [1/5] Environment, GPU & Disk Check ==="
 which python3
 python3 --version
