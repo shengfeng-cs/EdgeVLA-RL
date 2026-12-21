@@ -695,8 +695,8 @@ class Pi05RLAdapter(BaseVLAAdapter):
         dt = -1.0 / float(steps)
         for s in range(steps):
             t_tensor = torch.full((bsize,), 1.0 + s * dt, dtype=torch.float32, device=device)
-            v_cond = inner.denoise_step(cond_pad, cond_kv, x_t, t_tensor)
-            v_uncond = inner.denoise_step(uncond_pad, uncond_kv, x_t, t_tensor)
+            v_cond = inner.denoise_step(cond_pad, cond_kv, x_t, t_tensor).clone()
+            v_uncond = inner.denoise_step(uncond_pad, uncond_kv, x_t, t_tensor).clone()
             v_cfg = v_uncond + float(cfg_scale) * (v_cond - v_uncond)
             x_t = x_t + dt * v_cfg
         return x_t[:, :, : self.action_dim]
