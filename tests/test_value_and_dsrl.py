@@ -126,21 +126,26 @@ def test_feature_dsrl_noise_bounds_update_and_checkpoint(tmp_path: Path):
     assert torch.allclose(full_noise[:, 5:, :], torch.zeros_like(full_noise[:, 5:, :]))
     assert torch.allclose(full_noise[:, :, 7:], torch.zeros_like(full_noise[:, :, 7:]))
 
-    # Populate buffer and run SAC update
+    # Populate buffer and run multiple SAC updates (RLPD backup_entropy=False keeps Q bounded and alpha capped)
     buf = ChunkReplayBuffer(capacity=100, vlm_dim=64, state_dim=8, latent_dim=35)
     for _ in range(32):
+        done = bool(rng.random() < 0.15)
+        rew = 10.0 if done else -0.1
         buf.add(
             rng.normal(size=64),
             rng.normal(size=8),
             rng.uniform(-1.0, 1.0, size=35),
-            float(rng.choice([-0.01, 1.0])),
+            rew,
             rng.normal(size=64),
             rng.normal(size=8),
-            bool(rng.random() < 0.1),
+            done,
         )
-    batch = buf.sample(16, device=device, rng=rng)
-    metrics = agent.update(batch)
+    for _ in range(10):
+        batch = buf.sample(16, device=device, rng=rng)
+        metrics = agent.update(batch)
     assert all(np.isfinite(v) for v in metrics.values())
+    assert metrics["alpha"] <= cfg.max_alpha + 1e-6
+    assert abs(metrics["q_mean"]) < 30.0
 
     # Checkpoint round-trip
     ckpt = agent.save(tmp_path / "dsrl.pt")

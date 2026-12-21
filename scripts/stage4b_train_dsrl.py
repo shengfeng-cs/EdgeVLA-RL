@@ -25,9 +25,12 @@ def main() -> None:
     parser.add_argument("--denoising-steps", type=int, default=3)
     parser.add_argument("--quant-plan", type=str, default="bf16")
     parser.add_argument("--compile", action="store_true")
-    parser.add_argument("--episodes", type=int, default=250)
+    parser.add_argument("--episodes", type=int, default=210)
     parser.add_argument("--steer-horizon", type=int, default=5)
-    parser.add_argument("--noise-clip", type=float, default=1.5)
+    parser.add_argument("--noise-clip", type=float, default=1.0)
+    parser.add_argument("--prior-l2-weight", type=float, default=0.05)
+    parser.add_argument("--max-alpha", type=float, default=0.02)
+    parser.add_argument("--backup-entropy", action="store_true", help="Include entropy bonus in critic Bellman backup (disabled by default per RLPD/DSRL)")
     parser.add_argument("--out-dir", type=Path, default=Path("runs/track_a/feature_dsrl"))
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -57,6 +60,9 @@ def main() -> None:
         max_action_dim=adapter.max_action_dim,
         steer_horizon=args.steer_horizon,
         noise_clip=args.noise_clip,
+        prior_l2_weight=args.prior_l2_weight,
+        max_alpha=args.max_alpha,
+        backup_entropy=args.backup_entropy,
         total_online_episodes=args.episodes,
         seed=args.seed,
     )

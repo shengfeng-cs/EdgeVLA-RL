@@ -90,9 +90,11 @@ class DistributionalValueNet(nn.Module):
         self.num_bins = int(num_bins)
 
         self.vlm_norm = nn.LayerNorm(self.vlm_feature_dim)
+        self.vlm_proj = nn.Linear(self.vlm_feature_dim, 256)
         self.state_norm = nn.LayerNorm(self.state_dim)
+        self.state_proj = nn.Linear(self.state_dim, 64)
         self.task_emb = nn.Embedding(self.num_tasks, 64)
-        self.in_proj = nn.Linear(self.vlm_feature_dim + self.state_dim + 64, hidden_dim)
+        self.in_proj = nn.Linear(256 + 64 + 64, hidden_dim)
         self.blocks = nn.ModuleList([_ResMLPBlock(hidden_dim, dropout=dropout) for _ in range(num_layers)])
         self.out_norm = nn.LayerNorm(hidden_dim)
         self.head = nn.Linear(hidden_dim, self.num_bins)
@@ -103,8 +105,8 @@ class DistributionalValueNet(nn.Module):
         state: torch.Tensor,
         task_index: torch.Tensor,
     ) -> torch.Tensor:
-        vf = self.vlm_norm(vlm_feature.float())
-        st = self.state_norm(state.float())
+        vf = F.silu(self.vlm_proj(self.vlm_norm(vlm_feature.float())))
+        st = F.silu(self.state_proj(self.state_norm(state.float())))
         te = self.task_emb(task_index.long().clamp(0, self.num_tasks - 1))
         h = F.silu(self.in_proj(torch.cat([vf, st, te], dim=-1)))
         for blk in self.blocks:
@@ -397,6 +399,8 @@ def backfill_dataset_advantages(
     lookahead_n: int = 30,
     positive_quantile: float = 0.35,
     force_intervention_positive: bool = True,
+    force_demo_positive: bool = True,
+    min_threshold: Optional[float] = None,
     device_str: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run trained V_phi over all frames, compute boundary-exact N-step A_t, binarize per task, and persist."""
@@ -441,7 +445,9 @@ def backfill_dataset_advantages(
             all_v_pred[global_i] = float(v_pred[local_k])
             all_adv[global_i] = float(adv[local_k])
             all_tids[global_i] = int(reader.frames[global_i]["task_id"])
-            all_interv[global_i] = bool(reader.frames[global_i]["is_intervention"])
+            is_int = bool(reader.frames[global_i]["is_intervention"])
+            is_demo = bool(force_demo_positive and str(reader.frames[global_i].get("source", "")) == "open_source_demo")
+            all_interv[global_i] = is_int or is_demo
 
     adv_bins, per_task_stats = binarize_advantages_per_task(
         task_ids=all_tids,
@@ -449,6 +455,7 @@ def backfill_dataset_advantages(
         is_intervention=all_interv,
         positive_quantile=positive_quantile,
         force_intervention_positive=force_intervention_positive,
+        min_threshold=min_threshold,
     )
     reader.update_advantage_annotations(all_v_pred, all_adv, adv_bins)
 
@@ -456,6 +463,8 @@ def backfill_dataset_advantages(
         "num_frames": n_frames,
         "lookahead_n": lookahead_n,
         "positive_quantile": positive_quantile,
+        "min_threshold": min_threshold,
+        "force_demo_positive": force_demo_positive,
         "overall_positive_fraction": round(float(np.mean(adv_bins)), 4),
         "per_task": {str(tid): asdict(st) for tid, st in per_task_stats.items()},
     }

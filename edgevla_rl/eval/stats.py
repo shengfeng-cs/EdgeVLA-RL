@@ -141,18 +141,29 @@ def compare_condition_groups(
         for idx, adj_p in zip(tested_row_indices, p_adj, strict=True):
             rows[idx]["paired_p_holm"] = adj_p
 
-    # Condition-Flip Sanity Check verdict if RECAP Pos/Uncond/Neg exist
+    # Condition-Flip Sanity Check verdict if any RECAP *_pos / *_neg pair exists
     cond_flip: Dict[str, Any] = {"available": False}
+    cf_prefix: str | None = None
     if "recap_auto_pos" in results_by_group and "recap_auto_neg" in results_by_group:
-        sr_pos = results_by_group["recap_auto_pos"]["summary"]["success_rate"]
-        sr_neg = results_by_group["recap_auto_neg"]["summary"]["success_rate"]
+        cf_prefix = "recap_auto"
+    else:
+        for gname in sorted(results_by_group.keys()):
+            if gname.endswith("_pos"):
+                cand = gname[:-4]
+                if f"{cand}_neg" in results_by_group:
+                    cf_prefix = cand
+                    break
+    if cf_prefix is not None:
+        sr_pos = results_by_group[f"{cf_prefix}_pos"]["summary"]["success_rate"]
+        sr_neg = results_by_group[f"{cf_prefix}_neg"]["summary"]["success_rate"]
         sr_uncond = (
-            results_by_group["recap_auto_uncond"]["summary"]["success_rate"]
-            if "recap_auto_uncond" in results_by_group
+            results_by_group[f"{cf_prefix}_uncond"]["summary"]["success_rate"]
+            if f"{cf_prefix}_uncond" in results_by_group
             else None
         )
         cond_flip = {
             "available": True,
+            "prefix": cf_prefix,
             "sr_positive": sr_pos,
             "sr_uncond": sr_uncond,
             "sr_negative": sr_neg,

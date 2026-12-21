@@ -56,7 +56,7 @@ def main() -> None:
     gif_dir = (args.out_dir / "gifs") if args.save_gifs else None
 
     modes_to_run = (
-        [("recap_auto_pos", "positive"), ("recap_auto_uncond", "uncond"), ("recap_auto_neg", "negative")]
+        [(f"{args.group_name}_pos", "positive"), (f"{args.group_name}_uncond", "uncond"), (f"{args.group_name}_neg", "negative")]
         if args.run_cond_flip
         else [(args.group_name, args.advantage_mode)]
     )

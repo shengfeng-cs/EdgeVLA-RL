@@ -128,10 +128,17 @@ def _inject_lora_by_regex(
     return injected
 
 
-def apply_pi05_lora_preset(model: nn.Module, cfg: LoRAConfig) -> Dict[str, Any]:
+def apply_pi05_lora_preset(
+    model: nn.Module,
+    cfg: LoRAConfig,
+    reuse_existing_lora: bool = True,
+) -> Dict[str, Any]:
     """Freeze base policy weights and apply a named LoRA / Expert fine-tuning preset.
 
     Works on LeRobot `PI05Policy`, `SmolVLAPolicy`, or any compatible torch module.
+    When `reuse_existing_lora=True` and `LoRALinear` modules are already present (e.g., warm-starting
+    RECAP from a cold-start SFT adapter loaded with `merge_adapter=False`), preserves loaded LoRA
+    weights and re-enables their gradients without double-wrapping.
     """
     valid_presets = ("vlm_lora_plus_expert", "vlm_and_expert_lora", "expert_only", "all_attn_lora")
     if cfg.preset not in valid_presets:
@@ -141,18 +148,33 @@ def apply_pi05_lora_preset(model: nn.Module, cfg: LoRAConfig) -> Dict[str, Any]:
     for p in model.parameters():
         p.requires_grad = False
 
+    existing_lora = [name for name, mod in model.named_modules() if isinstance(mod, LoRALinear)]
     injected_lora: List[str] = []
     unfrozen_modules: List[str] = []
 
+    def _enable_existing_lora() -> List[str]:
+        names: List[str] = []
+        for name, mod in model.named_modules():
+            if isinstance(mod, LoRALinear):
+                if mod.merged:
+                    mod.unmerge()
+                mod.lora_A.requires_grad = True
+                mod.lora_B.requires_grad = True
+                names.append(name)
+        return names
+
     if cfg.preset == "vlm_lora_plus_expert":
         # Adapt PaliGemma / VLM attention so Advantage tokens gain dedicated attention pathways
-        injected_lora = _inject_lora_by_regex(
-            model,
-            r"(paligemma\.model\.language_model|paligemma\.language_model|vlm_with_expert\.vlm).*self_attn\.(q|k|v|o)_proj$",
-            rank=cfg.rank,
-            alpha=cfg.alpha,
-            dropout=cfg.dropout,
-        )
+        if reuse_existing_lora and existing_lora:
+            injected_lora = _enable_existing_lora()
+        else:
+            injected_lora = _inject_lora_by_regex(
+                model,
+                r"(paligemma\.model\.language_model|paligemma\.language_model|vlm_with_expert\.vlm).*self_attn\.(q|k|v|o)_proj$",
+                rank=cfg.rank,
+                alpha=cfg.alpha,
+                dropout=cfg.dropout,
+            )
         # Unfreeze full Action Expert + flow projections
         expert_rx = re.compile(
             r"(gemma_expert\.model|lm_expert|action_in_proj|action_out_proj|time_mlp_in|time_mlp_out|action_time_mlp)"
@@ -163,13 +185,16 @@ def apply_pi05_lora_preset(model: nn.Module, cfg: LoRAConfig) -> Dict[str, Any]:
                 unfrozen_modules.append(name)
 
     elif cfg.preset == "vlm_and_expert_lora":
-        injected_lora = _inject_lora_by_regex(
-            model,
-            r"self_attn\.(q|k|v|o)_proj$",
-            rank=cfg.rank,
-            alpha=cfg.alpha,
-            dropout=cfg.dropout,
-        )
+        if reuse_existing_lora and existing_lora:
+            injected_lora = _enable_existing_lora()
+        else:
+            injected_lora = _inject_lora_by_regex(
+                model,
+                r"self_attn\.(q|k|v|o)_proj$",
+                rank=cfg.rank,
+                alpha=cfg.alpha,
+                dropout=cfg.dropout,
+            )
         proj_rx = re.compile(r"(action_in_proj|action_out_proj|time_mlp_in|time_mlp_out|action_time_mlp)")
         for name, param in model.named_parameters():
             if proj_rx.search(name):
@@ -186,13 +211,16 @@ def apply_pi05_lora_preset(model: nn.Module, cfg: LoRAConfig) -> Dict[str, Any]:
                 unfrozen_modules.append(name)
 
     elif cfg.preset == "all_attn_lora":
-        injected_lora = _inject_lora_by_regex(
-            model,
-            r"(q|k|v|o)_proj$",
-            rank=cfg.rank,
-            alpha=cfg.alpha,
-            dropout=cfg.dropout,
-        )
+        if reuse_existing_lora and existing_lora:
+            injected_lora = _enable_existing_lora()
+        else:
+            injected_lora = _inject_lora_by_regex(
+                model,
+                r"(q|k|v|o)_proj$",
+                rank=cfg.rank,
+                alpha=cfg.alpha,
+                dropout=cfg.dropout,
+            )
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

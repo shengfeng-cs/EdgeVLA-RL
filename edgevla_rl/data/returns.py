@@ -171,6 +171,7 @@ def binarize_advantages_per_task(
     is_intervention: np.ndarray | None = None,
     positive_quantile: float = 0.35,
     force_intervention_positive: bool = True,
+    min_threshold: float | None = None,
 ) -> Tuple[np.ndarray, Dict[int, TaskAdvantageStats]]:
     """Compute per-task quantile threshold eps_l and binary indicator I_t = 1(A_t >= eps_l).
 
@@ -201,6 +202,8 @@ def binarize_advantages_per_task(
         # Compute quantile on non-intervention frames if enough exist, else all frames
         ref_adv = task_adv[~task_int] if np.sum(~task_int) >= 10 else task_adv
         eps = float(np.quantile(ref_adv, 1.0 - positive_quantile))
+        if min_threshold is not None:
+            eps = max(float(min_threshold), eps)
 
         pos = task_adv >= eps
         forced_count = 0

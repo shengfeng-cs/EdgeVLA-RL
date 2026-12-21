@@ -73,3 +73,11 @@ def test_per_task_quantile_binarization_and_intervention_override():
     # Intervention frame forced to positive=1
     assert bins[10] == 1
     assert stats[1].intervention_forced_frames == 1
+
+    # With min_threshold=0.0, strictly negative non-intervention advantages stay 0
+    bins_clamped, stats_clamped = binarize_advantages_per_task(
+        tids, advs, is_intervention=interv, positive_quantile=0.3, force_intervention_positive=True, min_threshold=0.0
+    )
+    assert stats_clamped[1].threshold == 0.0
+    assert bins_clamped[10] == 1
+    assert np.sum(bins_clamped[11:]) == 0

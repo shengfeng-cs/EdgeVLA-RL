@@ -23,6 +23,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3.0e-4)
     parser.add_argument("--lookahead-n", type=int, default=30)
     parser.add_argument("--positive-quantile", type=float, default=0.35)
+    parser.add_argument("--min-threshold", type=float, default=None, help="Optional floor on per-task advantage threshold (e.g., 0.0)")
+    parser.add_argument("--no-force-demo-positive", action="store_true", help="Do not force open_source_demo frames positive")
     parser.add_argument("--gate-min-spearman", type=float, default=0.75)
     parser.add_argument("--gate-min-roc-auc", type=float, default=0.85)
     parser.add_argument("--force-backfill", action="store_true", help="Backfill even if Gate 3 sanity warns")
@@ -52,6 +54,8 @@ def main() -> None:
         lookahead_n=args.lookahead_n,
         positive_quantile=args.positive_quantile,
         force_intervention_positive=True,
+        force_demo_positive=not args.no_force_demo_positive,
+        min_threshold=args.min_threshold,
     )
     print("\nAdvantage Backfill Summary:")
     print(json.dumps(adv_summary, indent=2))

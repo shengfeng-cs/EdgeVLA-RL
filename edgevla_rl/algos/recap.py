@@ -18,7 +18,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from edgevla_rl.data.dataset import RecapTransitionDataset
 from edgevla_rl.data.schema import RolloutDatasetReader
@@ -35,6 +35,7 @@ class RecapTrainConfig:
     lora_dropout: float = 0.05
     advantage_dropout: float = 0.30
     negative_loss_weight: float = 1.0
+    balance_advantage_classes: bool = True
     lr: float = 1.5e-5
     min_lr_ratio: float = 0.1
     weight_decay: float = 0.01
@@ -121,10 +122,34 @@ def train_recap_policy(
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
+    sampler = None
+    if cfg.mode == "recap" and cfg.balance_advantage_classes and len(ds) > 0:
+        from collections import Counter
+
+        strata: List[tuple[int, int]] = []
+        for eid, t in ds._samples:
+            row = ds._ep_frames[eid][t]
+            strata.append((int(row["task_id"]), int(row.get("advantage_bin", 1))))
+        counts = Counter(strata)
+        if len(counts) > 1:
+            sample_weights = torch.tensor(
+                [1.0 / float(counts[s]) for s in strata],
+                dtype=torch.double,
+            )
+            gen = torch.Generator()
+            gen.manual_seed(cfg.seed)
+            sampler = WeightedRandomSampler(
+                weights=sample_weights,
+                num_samples=len(ds),
+                replacement=True,
+                generator=gen,
+            )
+
     loader = DataLoader(
         ds,
         batch_size=cfg.micro_batch_size,
-        shuffle=True,
+        shuffle=(sampler is None),
+        sampler=sampler,
         drop_last=len(ds) >= cfg.micro_batch_size,
         num_workers=cfg.num_workers,
         pin_memory=torch.cuda.is_available(),
@@ -155,6 +180,7 @@ def train_recap_policy(
 
     adapter.policy.train()
     log_file = out / "train_log.jsonl"
+    log_file.write_text("", encoding="utf-8")
     data_iter = iter(loader)
     t_start = time.perf_counter()
     final_loss = 0.0

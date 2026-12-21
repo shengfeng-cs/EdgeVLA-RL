@@ -118,6 +118,15 @@ def test_pi05_lora_presets_and_checkpoint_roundtrip(tmp_path: Path):
         torch.full_like(m1_copy.paligemma.language_model.layers[0].self_attn.q_proj.lora_B, 0.25),
     )
     assert torch.allclose(m1_copy.action_out_proj.bias, torch.full_like(m1_copy.action_out_proj.bias, 0.5))
+
+    # Warm-start reuse_existing_lora=True preserves loaded LoRA weights & re-enables grads without double wrapping
+    info_warm = apply_pi05_lora_preset(m1_copy, cfg1, reuse_existing_lora=True)
+    assert info_warm["lora_layers_injected"] == 4
+    q_lora = m1_copy.paligemma.language_model.layers[0].self_attn.q_proj
+    assert isinstance(q_lora, LoRALinear) and not isinstance(q_lora.base_layer, LoRALinear)
+    assert q_lora.lora_B.requires_grad is True
+    assert torch.allclose(q_lora.lora_B, torch.full_like(q_lora.lora_B, 0.25))
+
     assert merge_lora_weights(m1_copy) == 4
 
     # Preset 2: expert_only (0 LoRA layers, VLM fully frozen)

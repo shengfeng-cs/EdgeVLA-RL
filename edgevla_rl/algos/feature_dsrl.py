@@ -35,8 +35,8 @@ class DSRLConfig:
     chunk_size: int = 50
     max_action_dim: int = 32
     execution_horizon: int = 10
-    noise_clip: float = 1.5
-    prior_l2_weight: float = 0.01
+    noise_clip: float = 1.0
+    prior_l2_weight: float = 0.05
     vlm_feature_dim: int = 2048
     state_dim: int = 8
     vlm_proj_dim: int = 256
@@ -47,12 +47,18 @@ class DSRLConfig:
     batch_size: int = 128
     actor_lr: float = 3.0e-4
     critic_lr: float = 3.0e-4
-    alpha_lr: float = 3.0e-4
-    gamma: float = 0.99
+    alpha_lr: float = 1.0e-4
+    backup_entropy: bool = False
+    init_alpha: float = 0.005
+    min_alpha: float = 1.0e-4
+    max_alpha: float = 0.02
+    init_log_std_bias: float = -1.2
+    gamma: float = 0.96
     tau: float = 0.005
-    step_penalty: float = -0.01
-    success_reward: float = 1.0
-    total_online_episodes: int = 250
+    step_penalty: float = -0.1
+    fail_penalty: float = -2.0
+    success_reward: float = 10.0
+    total_online_episodes: int = 210
     warmup_episodes: int = 15
     buffer_capacity: int = 50_000
     seed: int = 42
@@ -120,7 +126,8 @@ class SquashedGaussianSteeringActor(nn.Module):
         proj_dim: int,
         hidden_dim: int,
         latent_dim: int,
-        noise_clip: float = 1.5,
+        noise_clip: float = 1.0,
+        init_log_std_bias: float = -1.2,
     ) -> None:
         super().__init__()
         self.encoder = _ObsEncoder(vlm_dim, state_dim, proj_dim)
@@ -135,9 +142,11 @@ class SquashedGaussianSteeringActor(nn.Module):
         )
         self.mean_head = nn.Linear(hidden_dim, latent_dim)
         self.log_std_head = nn.Linear(hidden_dim, latent_dim)
-        # Start near zero steering so initial behavior matches base flow policy prior closely
+        # Start near zero steering with gentle initial std around the strong x_1=0 prior
         nn.init.zeros_(self.mean_head.weight)
         nn.init.zeros_(self.mean_head.bias)
+        nn.init.zeros_(self.log_std_head.weight)
+        nn.init.constant_(self.log_std_head.bias, float(init_log_std_bias))
 
     def forward(
         self,
@@ -278,6 +287,7 @@ class FeatureDSRLAgent:
             hidden_dim=cfg.hidden_dim,
             latent_dim=cfg.latent_dim,
             noise_clip=cfg.noise_clip,
+            init_log_std_bias=cfg.init_log_std_bias,
         ).to(device)
         self.critic = TwinLayerNormCritic(
             vlm_dim=cfg.vlm_feature_dim,
@@ -298,7 +308,8 @@ class FeatureDSRLAgent:
         self.target_critic.load_state_dict(self.critic.state_dict())
 
         self.target_entropy = -float(cfg.latent_dim) * 0.5
-        self.log_alpha = torch.zeros(1, device=device, requires_grad=True)
+        init_log_alpha = math.log(max(1e-6, float(cfg.init_alpha)))
+        self.log_alpha = torch.full((1,), init_log_alpha, device=device, dtype=torch.float32, requires_grad=True)
 
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=cfg.actor_lr)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=cfg.critic_lr)
@@ -340,11 +351,13 @@ class FeatureDSRLAgent:
         nst = batch["next_state"]
         d = batch["done"]
 
-        # 1. Critic update
+        # 1. Critic update (RLPD/DSRL: backup_entropy=False keeps Q strictly aligned with task return)
         with torch.no_grad():
             next_z, next_logp = self.actor(nvf, nst, deterministic=False)
             tq1, tq2 = self.target_critic(nvf, nst, next_z)
-            min_tq = torch.min(tq1, tq2) - self.alpha.detach() * next_logp
+            min_tq = torch.min(tq1, tq2)
+            if self.cfg.backup_entropy:
+                min_tq = min_tq - self.alpha.detach() * next_logp
             target_q = r + (1.0 - d) * self.cfg.gamma * min_tq
 
         q1, q2 = self.critic(vf, st, z)
@@ -365,11 +378,16 @@ class FeatureDSRLAgent:
         torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 10.0)
         self.actor_opt.step()
 
-        # 3. Entropy temperature alpha update
+        # 3. Entropy temperature alpha update (clamped to [min_alpha, max_alpha] so entropy cannot drown task reward)
         alpha_loss = -(self.log_alpha * (logp.detach() + self.target_entropy)).mean()
         self.alpha_opt.zero_grad(set_to_none=True)
         alpha_loss.backward()
         self.alpha_opt.step()
+        with torch.no_grad():
+            self.log_alpha.clamp_(
+                math.log(max(1e-8, float(self.cfg.min_alpha))),
+                math.log(max(1e-8, float(self.cfg.max_alpha))),
+            )
 
         # 4. Soft target critic update
         with torch.no_grad():
@@ -456,6 +474,8 @@ def train_feature_dsrl(
     log_path = out / "dsrl_train_log.jsonl"
     log_path.write_text("", encoding="utf-8")
     recent_success: List[int] = []
+    best_rolling_sr = -1.0
+    best_ckpt_path: Optional[Path] = None
     t_start = time.perf_counter()
 
     if torch.cuda.is_available():
@@ -478,7 +498,15 @@ def train_feature_dsrl(
 
             while not done:
                 if ep <= cfg.warmup_episodes:
-                    z_low = np.clip(rng.normal(0.0, 0.8, size=(cfg.latent_dim,)), -cfg.noise_clip, cfg.noise_clip).astype(np.float32)
+                    if ep <= len(envs):
+                        # Seed offline buffer with pure x_1=0 baseline trajectories (one per task)
+                        z_low = np.zeros((cfg.latent_dim,), dtype=np.float32)
+                    else:
+                        z_low = np.clip(
+                            rng.normal(0.0, 0.30, size=(cfg.latent_dim,)),
+                            -cfg.noise_clip,
+                            cfg.noise_clip,
+                        ).astype(np.float32)
                     full_noise = expand_latent_noise_to_chunk(
                         torch.from_numpy(z_low).to(adapter.device),
                         chunk_size=cfg.chunk_size,
@@ -505,6 +533,8 @@ def train_feature_dsrl(
                         ep_success = bool(info.get("success", False))
                         if ep_success:
                             chunk_reward = cfg.success_reward
+                        else:
+                            chunk_reward = cfg.step_penalty + cfg.fail_penalty
                         break
 
                 # Single-pass prefill for next_obs (reused immediately on the next chunk iteration!)
@@ -554,13 +584,18 @@ def train_feature_dsrl(
             if ep == 1 or ep % 25 == 0 or ep == cfg.total_online_episodes:
                 q_val = last_metrics.get("q_mean", float("nan"))
                 z_val = last_metrics.get("z_norm", float("nan"))
+                a_val = last_metrics.get("alpha", float("nan"))
                 print(
                     f"[DSRL {ep:3d}/{cfg.total_online_episodes}] task={env.config.task_id} "
                     f"succ={int(ep_success)} roll20_sr={win_sr*100:.1f}% "
                     f"buf={len(online_buf)}/{len(offline_buf)} "
-                    f"q={q_val:.3f} |z|={z_val:.2f} elapsed={entry['elapsed_s']:.1f}s",
+                    f"q={q_val:.3f} alpha={a_val:.4f} |z|={z_val:.2f} elapsed={entry['elapsed_s']:.1f}s",
                     flush=True,
                 )
+
+            if ep >= 40 and win_sr >= best_rolling_sr:
+                best_rolling_sr = win_sr
+                best_ckpt_path = agent.save(out / "dsrl_best.pt", extra_meta={"episode": ep, "rolling20_sr": win_sr})
 
             if ep % 50 == 0:
                 agent.save(out / f"dsrl_ep_{ep:04d}.pt", extra_meta={"episode": ep, "rolling20_sr": win_sr})
@@ -574,6 +609,8 @@ def train_feature_dsrl(
         "total_episodes": cfg.total_online_episodes,
         "overall_success_rate": round(float(np.mean(recent_success)), 4),
         "last20_success_rate": round(float(np.mean(recent_success[-20:])), 4),
+        "best_rolling20_sr": round(float(best_rolling_sr), 4) if best_rolling_sr >= 0 else None,
+        "best_checkpoint_path": str(best_ckpt_path) if best_ckpt_path is not None else None,
         "peak_vram_mb": peak_mb,
         "elapsed_s": round(time.perf_counter() - t_start, 2),
         "checkpoint_path": str(final_ckpt),
