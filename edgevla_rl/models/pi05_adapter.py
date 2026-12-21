@@ -500,12 +500,25 @@ class Pi05RLAdapter(BaseVLAAdapter):
             print(f"[WARN] torch.compile skipped: {exc}", flush=True)
 
     def _infer_vlm_dim(self) -> int:
-        pwe = getattr(getattr(self.policy, "model", None), "paligemma_with_expert", None)
+        inner = getattr(self.policy, "model", None)
+        pwe = getattr(inner, "paligemma_with_expert", None)
         if pwe is not None:
             cfg = getattr(getattr(pwe, "paligemma", None), "config", None)
             text_cfg = getattr(cfg, "text_config", cfg)
             if text_cfg is not None and hasattr(text_cfg, "hidden_size"):
                 return int(text_cfg.hidden_size)
+        vwe = getattr(inner, "vlm_with_expert", None)
+        if vwe is not None:
+            for obj in (
+                getattr(vwe, "config", None),
+                getattr(getattr(vwe, "vlm", None), "config", None),
+                getattr(vwe.get_vlm_model(), "config", None) if hasattr(vwe, "get_vlm_model") else None,
+            ):
+                if obj is None:
+                    continue
+                text_cfg = getattr(obj, "text_config", obj)
+                if text_cfg is not None and hasattr(text_cfg, "hidden_size"):
+                    return int(text_cfg.hidden_size)
         return 2048
 
     @property
@@ -563,11 +576,40 @@ class Pi05RLAdapter(BaseVLAAdapter):
         self,
         proc_batch: Dict[str, Any],
     ) -> Tuple[torch.Tensor, torch.Tensor, Any]:
-        """Single-pass Pi0.5 VLM prefill returning BOTH pooled VLM features (B, D) and KV cache."""
-        from lerobot.policies.pi05.modeling_pi05 import make_att_2d_masks  # type: ignore
+        """Single-pass Pi0.5 / SmolVLA VLM prefill returning BOTH pooled VLM features (B, D) and KV cache."""
         from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS  # type: ignore
 
         inner = self.policy.model
+        if self.policy_type == "smolvla":
+            from lerobot.policies.smolvla.modeling_smolvla import make_att_2d_masks  # type: ignore
+
+            proc_b = self.policy._prepare_batch(proc_batch) if hasattr(self.policy, "_prepare_batch") else proc_batch
+            images, img_masks = self.policy.prepare_images(proc_b)
+            state = self.policy.prepare_state(proc_b)
+            tokens = proc_b[OBS_LANGUAGE_TOKENS]
+            masks = proc_b[OBS_LANGUAGE_ATTENTION_MASK]
+
+            use_autocast = self.device.type == "cuda"
+            with torch.autocast(device_type=self.device.type, dtype=self.compute_dtype, enabled=use_autocast):
+                prefix_embs, prefix_pad_masks, prefix_att_masks = inner.embed_prefix(
+                    images, img_masks, tokens, masks, state=state
+                )
+                att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+                pos_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+                (prefix_out, _), past_key_values = inner.vlm_with_expert.forward(
+                    attention_mask=att_2d,
+                    position_ids=pos_ids,
+                    past_key_values=None,
+                    inputs_embeds=[prefix_embs, None],
+                    use_cache=inner.config.use_cache,
+                    fill_kv_cache=True,
+                )
+            valid = prefix_pad_masks.unsqueeze(-1).float()
+            pooled = (prefix_out.float() * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+            return pooled, prefix_pad_masks, past_key_values
+
+        from lerobot.policies.pi05.modeling_pi05 import make_att_2d_masks  # type: ignore
+
         images, img_masks = self.policy._preprocess_images(proc_batch)
         tokens = proc_batch[OBS_LANGUAGE_TOKENS]
         masks = proc_batch[OBS_LANGUAGE_ATTENTION_MASK]
@@ -602,7 +644,12 @@ class Pi05RLAdapter(BaseVLAAdapter):
         inner = self.policy.model
         bsize = prefix_pad_masks.shape[0]
         device = prefix_pad_masks.device
-        steps = int(num_steps or self.policy.config.num_inference_steps)
+        default_steps = getattr(
+            self.policy.config,
+            "num_inference_steps",
+            getattr(self.policy.config, "num_steps", 10),
+        )
+        steps = int(num_steps or default_steps)
 
         if noise is None:
             x_t = inner.sample_noise((bsize, self.chunk_size, self.max_action_dim), device)
@@ -610,16 +657,18 @@ class Pi05RLAdapter(BaseVLAAdapter):
             x_t = noise.to(device=device, dtype=torch.float32)
 
         dt = -1.0 / float(steps)
-        for s in range(steps):
-            t_val = 1.0 + s * dt
-            t_tensor = torch.full((bsize,), t_val, dtype=torch.float32, device=device)
-            v_t = inner.denoise_step(
-                prefix_pad_masks=prefix_pad_masks,
-                past_key_values=past_key_values,
-                x_t=x_t,
-                timestep=t_tensor,
-            )
-            x_t = x_t + dt * v_t
+        use_autocast = (self.device.type == "cuda") and (self.policy_type == "smolvla")
+        with torch.autocast(device_type=self.device.type, dtype=self.compute_dtype, enabled=use_autocast):
+            for s in range(steps):
+                t_val = 1.0 + s * dt
+                t_tensor = torch.full((bsize,), t_val, dtype=torch.float32, device=device)
+                v_t = inner.denoise_step(
+                    prefix_pad_masks=prefix_pad_masks,
+                    past_key_values=past_key_values,
+                    x_t=x_t,
+                    timestep=t_tensor,
+                )
+                x_t = x_t + dt * v_t
         return x_t[:, :, : self.action_dim]
 
     @torch.no_grad()
@@ -637,7 +686,7 @@ class Pi05RLAdapter(BaseVLAAdapter):
         raw_batch = self.build_raw_batch(obs_list, [advantage_mode] * len(obs_list))
         proc_batch = self.preprocess(raw_batch) if self.preprocess is not None else raw_batch
 
-        if self.policy_type == "pi05":
+        if self.policy_type in ("pi05", "smolvla"):
             pooled, pad_masks, kv_cache = self.encode_vlm_prefix_and_cache(proc_batch)
             if cfg_scale > 1.0 and advantage_mode != "uncond":
                 # Classifier-Free Guidance (RECAP Sec. IV-B): v = v_uncond + beta * (v_cond - v_uncond)
@@ -663,8 +712,8 @@ class Pi05RLAdapter(BaseVLAAdapter):
             feats_np = pooled.detach().cpu().numpy().astype(np.float32) if return_vlm_features else None
             return self._postprocess_actions(actions_t), feats_np
 
-        # Generic LeRobot fallback (e.g., SmolVLA in Track B)
-        use_autocast = (self.device.type == "cuda") and (self.policy_type == "smolvla")
+        # Generic LeRobot fallback
+        use_autocast = self.device.type == "cuda"
         with torch.autocast(device_type=self.device.type, dtype=self.compute_dtype, enabled=use_autocast):
             if custom_noise is not None:
                 actions_t = self.policy.predict_action_chunk(proc_batch, noise=custom_noise)

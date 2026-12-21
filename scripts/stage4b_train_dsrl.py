@@ -26,6 +26,8 @@ def main() -> None:
     parser.add_argument("--quant-plan", type=str, default="bf16")
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--episodes", type=int, default=210)
+    parser.add_argument("--warmup-episodes", type=int, default=15)
+    parser.add_argument("--gamma", type=float, default=0.96)
     parser.add_argument("--steer-horizon", type=int, default=5)
     parser.add_argument("--noise-clip", type=float, default=1.0)
     parser.add_argument("--prior-l2-weight", type=float, default=0.05)
@@ -63,6 +65,8 @@ def main() -> None:
         prior_l2_weight=args.prior_l2_weight,
         max_alpha=args.max_alpha,
         backup_entropy=args.backup_entropy,
+        gamma=args.gamma,
+        warmup_episodes=args.warmup_episodes,
         total_online_episodes=args.episodes,
         seed=args.seed,
     )
