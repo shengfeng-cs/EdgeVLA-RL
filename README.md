@@ -1,7 +1,7 @@
 # EdgeVLA-RL
 
 **Single-GPU (RTX 4090D 24 GB) Flow-Matching VLA Post-Training & Edge-Degraded Recovery Lab**  
-Built directly on top of the validated [`EdgeVLA-Bench`](../EdgeVLA-Bench) Linux EGL + MuJoCo + LeRobot 0.4.4 (`PI05Policy` / `SmolVLAPolicy`) runtime stack.
+Built directly on top of the validated [`EdgeVLA-Bench`](https://github.com/shengfeng-cs/EdgeVLA-Bench) Linux EGL + MuJoCo + LeRobot 0.4.4 (`PI05Policy` / `SmolVLAPolicy`) runtime stack.
 
 ---
 
