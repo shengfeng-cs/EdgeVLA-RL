@@ -90,7 +90,11 @@ def evaluate_policy_condition(
     cfg_scale: float = 1.0,
     denoising_steps: Optional[int] = None,
     dsrl_agent: Optional[FeatureDSRLAgent] = None,
+    dsrl_bon_candidates: int = 0,
+    dsrl_bon_std: float = 0.45,
+    dsrl_bon_include_actor: bool = True,
     zero_noise: bool = False,
+    noise_scale: Optional[float] = None,
     perturbation: str = "none",
     init_state_noise_std: float = 0.0,
     latency_ms: float = 0.0,
@@ -129,19 +133,43 @@ def evaluate_policy_condition(
 
                 def _predict_single(o: FormattedObs) -> np.ndarray:
                     if dsrl_agent is not None:
-                        raw_b = adapter.build_raw_batch([o], ["uncond"])
+                        raw_b = adapter.build_raw_batch([o], [advantage_mode])
                         proc_b = adapter.preprocess(raw_b) if adapter.preprocess is not None else raw_b
                         feat_t, pad_m, kv = adapter.encode_vlm_prefix_and_cache(proc_b)
-                        _, full_noise = dsrl_agent.select_noise(
-                            feat_t[0].cpu().numpy(), o.state, deterministic=True
-                        )
+                        if dsrl_bon_candidates > 1:
+                            _, full_noise = dsrl_agent.select_noise_bon(
+                                feat_t[0].cpu().numpy(),
+                                o.state,
+                                num_candidates=dsrl_bon_candidates,
+                                candidate_std=dsrl_bon_std,
+                                include_zero=True,
+                                include_actor=dsrl_bon_include_actor,
+                            )
+                        else:
+                            _, full_noise = dsrl_agent.select_noise(
+                                feat_t[0].cpu().numpy(), o.state, deterministic=True
+                            )
                         act_t = adapter.denoise_from_cache(pad_m, kv, noise=full_noise, num_steps=denoising_steps)
                         return adapter._postprocess_actions(act_t)[0]
-                    custom_noise = (
-                        torch.zeros((1, adapter.chunk_size, adapter.max_action_dim), device=adapter.device, dtype=torch.float32)
-                        if zero_noise
-                        else None
-                    )
+                    eff_scale = 0.0 if zero_noise else noise_scale
+                    if eff_scale is not None:
+                        if eff_scale <= 0.0:
+                            custom_noise = torch.zeros(
+                                (1, adapter.chunk_size, adapter.max_action_dim),
+                                device=adapter.device,
+                                dtype=torch.float32,
+                            )
+                        else:
+                            custom_noise = (
+                                torch.randn(
+                                    (1, adapter.chunk_size, adapter.max_action_dim),
+                                    device=adapter.device,
+                                    dtype=torch.float32,
+                                )
+                                * float(eff_scale)
+                            )
+                    else:
+                        custom_noise = None
                     chunks, _ = adapter.predict_batch(
                         [o],
                         advantage_mode=advantage_mode,
@@ -235,6 +263,8 @@ def evaluate_policy_condition(
         "advantage_mode": advantage_mode,
         "cfg_scale": cfg_scale,
         "zero_noise": zero_noise,
+        "noise_scale": 0.0 if zero_noise else noise_scale,
+        "dsrl_bon_candidates": dsrl_bon_candidates,
         "perturbation": perturbation,
         "init_state_noise_std": init_state_noise_std,
         "latency_ms": latency_ms,

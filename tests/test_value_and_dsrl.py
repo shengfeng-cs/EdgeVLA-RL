@@ -156,6 +156,12 @@ def test_feature_dsrl_noise_bounds_update_and_checkpoint(tmp_path: Path):
     z2, _ = loaded.select_noise(vf_test, st_test, deterministic=True)
     assert np.allclose(z1, z2, atol=1e-6)
 
+    # Test-time Critic-Guided Best-of-N latent selection
+    z_bon, fn_bon = loaded.select_noise_bon(vf_test, st_test, num_candidates=16, candidate_std=0.4)
+    assert z_bon.shape == (35,)
+    assert np.all(np.abs(z_bon) <= cfg.noise_clip + 1e-5)
+    assert fn_bon.shape == (1, 50, 32)
+
 
 def test_intervention_monitor_triggers():
     mon = InterventionMonitor(

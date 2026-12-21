@@ -22,6 +22,8 @@ def main() -> None:
     parser.add_argument("--processor-dir", type=str, default=None, help="Saved LIBERO processor dir when using pi05_base")
     parser.add_argument("--include-demo-dir", type=Path, default=None, help="Optional open-source D_0 demo dir to merge with extracted VLM features")
     parser.add_argument("--teacher-repo", type=str, default=None, help="Enable Teacher-as-Human intervention if set")
+    parser.add_argument("--teacher-policy-type", type=str, default=None, help="Optional teacher policy_type (e.g., pi05 teaching smolvla)")
+    parser.add_argument("--teacher-denoising-steps", type=int, default=3)
     parser.add_argument("--suite", type=str, default="libero_10")
     parser.add_argument("--task-ids", type=int, nargs="+", default=[0])
     parser.add_argument("--episodes-per-task", type=int, default=150)
@@ -56,14 +58,15 @@ def main() -> None:
     interv_cfg = InterventionConfig(enabled=False)
     source = "rollout_auto"
     if args.teacher_repo:
+        t_ptype = args.teacher_policy_type or args.policy_type
         teacher = Pi05RLAdapter(
             model_repo=args.teacher_repo,
-            policy_type=args.policy_type,
-            denoising_steps=args.denoising_steps,
+            policy_type=t_ptype,
+            denoising_steps=args.teacher_denoising_steps,
             compile_denoise=args.compile,
         )
         teacher_fn = lambda obs_list: teacher.predict_batch(
-            obs_list, advantage_mode="uncond", num_steps=args.denoising_steps, return_vlm_features=False
+            obs_list, advantage_mode="uncond", num_steps=args.teacher_denoising_steps, return_vlm_features=False
         )[0]
         interv_cfg = InterventionConfig(enabled=True)
         source = "rollout_interv"

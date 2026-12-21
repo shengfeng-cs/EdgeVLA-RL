@@ -759,6 +759,11 @@ class Pi05RLAdapter(BaseVLAAdapter):
         if gradient_checkpointing and hasattr(self.policy.model, "gradient_checkpointing_enable"):
             self.policy.model.gradient_checkpointing_enable()
         info = apply_pi05_lora_preset(self.policy, lora_cfg)
+        # For lightweight SmolVLA (450M), keep trainable params in FP32 so small LRs (2e-5) never underflow BF16 ULP
+        if self.policy_type == "smolvla":
+            for p in self.policy.parameters():
+                if p.requires_grad and p.dtype != torch.float32:
+                    p.data = p.data.float()
         self.policy.to(self.device)
         return info
 
@@ -790,8 +795,10 @@ class Pi05RLAdapter(BaseVLAAdapter):
             )
 
         weights = batch_dict["sample_weight"].to(device=self.device, dtype=torch.float32)
-        per_sample_loss, loss_dict = self.policy.forward(proc_batch, reduction="none")
-        weighted_loss = (per_sample_loss * weights).sum() / weights.sum().clamp(min=1e-6)
+        use_autocast = (self.device.type == "cuda") and (self.policy_type == "smolvla")
+        with torch.autocast(device_type=self.device.type, dtype=self.compute_dtype, enabled=use_autocast):
+            per_sample_loss, loss_dict = self.policy.forward(proc_batch, reduction="none")
+        weighted_loss = (per_sample_loss.float() * weights).sum() / weights.sum().clamp(min=1e-6)
         metrics = {
             "loss": float(weighted_loss.detach().item()),
             "raw_loss": float(loss_dict.get("loss", weighted_loss.detach().item())),

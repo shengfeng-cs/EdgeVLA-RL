@@ -31,6 +31,10 @@ def main() -> None:
     parser.add_argument("--run-cond-flip", action="store_true", help="Evaluate positive, uncond, and negative together")
     parser.add_argument("--cfg-scale", type=float, default=1.0)
     parser.add_argument("--zero-noise", action="store_true", help="Evaluate with deterministic zero initial noise x_1=0")
+    parser.add_argument("--noise-scale", type=float, default=None, help="Optional initial Gaussian noise std sigma (e.g., 0.25, 0.5, 0.75)")
+    parser.add_argument("--dsrl-bon", type=int, default=0, help="Enable test-time critic Best-of-N latent search when >1")
+    parser.add_argument("--dsrl-bon-std", type=float, default=0.45)
+    parser.add_argument("--dsrl-bon-no-actor", action="store_true", help="Pure critic Best-of-N without actor mean candidate")
     parser.add_argument("--perturbation", type=str, default="none")
     parser.add_argument("--init-noise", type=float, default=0.0)
     parser.add_argument("--latency-ms", type=float, default=0.0)
@@ -74,7 +78,11 @@ def main() -> None:
             cfg_scale=args.cfg_scale,
             denoising_steps=args.denoising_steps,
             dsrl_agent=dsrl_agent,
+            dsrl_bon_candidates=args.dsrl_bon,
+            dsrl_bon_std=args.dsrl_bon_std,
+            dsrl_bon_include_actor=not args.dsrl_bon_no_actor,
             zero_noise=args.zero_noise,
+            noise_scale=args.noise_scale,
             perturbation=args.perturbation,
             init_state_noise_std=args.init_noise,
             latency_ms=args.latency_ms,

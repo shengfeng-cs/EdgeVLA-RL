@@ -140,7 +140,7 @@ def apply_pi05_lora_preset(
     RECAP from a cold-start SFT adapter loaded with `merge_adapter=False`), preserves loaded LoRA
     weights and re-enables their gradients without double-wrapping.
     """
-    valid_presets = ("vlm_lora_plus_expert", "vlm_and_expert_lora", "expert_only", "all_attn_lora")
+    valid_presets = ("vlm_lora_plus_expert", "vlm_and_expert_lora", "expert_only", "all_attn_lora", "full_weights")
     if cfg.preset not in valid_presets:
         raise ValueError(f"Unknown LoRA preset '{cfg.preset}'. Choose from {valid_presets}")
 
@@ -221,6 +221,13 @@ def apply_pi05_lora_preset(
                 alpha=cfg.alpha,
                 dropout=cfg.dropout,
             )
+
+    elif cfg.preset == "full_weights":
+        # Unfreeze all parameters (e.g., ViT + VLM + Action Expert on lightweight SmolVLA-450M)
+        for name, param in model.named_parameters():
+            if "lm_head" not in name:
+                param.requires_grad = True
+                unfrozen_modules.append(name)
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

@@ -23,7 +23,7 @@ def main() -> None:
     parser.add_argument(
         "--lora-preset",
         type=str,
-        choices=["vlm_lora_plus_expert", "vlm_and_expert_lora", "expert_only"],
+        choices=["vlm_lora_plus_expert", "vlm_and_expert_lora", "expert_only", "full_weights"],
         default="vlm_lora_plus_expert",
     )
     parser.add_argument("--lora-rank", type=int, default=16)

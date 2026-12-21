@@ -32,6 +32,7 @@ def main() -> None:
     parser.add_argument("--noise-clip", type=float, default=1.0)
     parser.add_argument("--prior-l2-weight", type=float, default=0.05)
     parser.add_argument("--max-alpha", type=float, default=0.02)
+    parser.add_argument("--advantage-mode", type=str, choices=["positive", "uncond", "negative"], default="uncond")
     parser.add_argument("--backup-entropy", action="store_true", help="Include entropy bonus in critic Bellman backup (disabled by default per RLPD/DSRL)")
     parser.add_argument("--out-dir", type=Path, default=Path("runs/track_a/feature_dsrl"))
     parser.add_argument("--seed", type=int, default=42)
@@ -70,7 +71,14 @@ def main() -> None:
         total_online_episodes=args.episodes,
         seed=args.seed,
     )
-    summary = train_feature_dsrl(adapter, env_cfgs, args.out_dir, cfg=cfg, denoising_steps=args.denoising_steps)
+    summary = train_feature_dsrl(
+        adapter,
+        env_cfgs,
+        args.out_dir,
+        cfg=cfg,
+        denoising_steps=args.denoising_steps,
+        advantage_mode=args.advantage_mode,
+    )
     print(json.dumps(summary, indent=2))
 
 

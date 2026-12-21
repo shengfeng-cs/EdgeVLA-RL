@@ -342,6 +342,76 @@ class FeatureDSRLAgent:
         )
         return z_low.squeeze(0).cpu().numpy().astype(np.float32), full_noise
 
+    @torch.no_grad()
+    def select_noise_bon(
+        self,
+        vlm_feat: np.ndarray,
+        state: np.ndarray,
+        num_candidates: int = 64,
+        candidate_std: float = 0.45,
+        include_zero: bool = True,
+        include_actor: bool = True,
+        prior_l2_penalty: Optional[float] = None,
+    ) -> Tuple[np.ndarray, torch.Tensor]:
+        """Test-time critic-guided Best-of-N latent noise selection (~0.2 ms batched MLP, 1 denoise pass)."""
+        n = max(2, int(num_candidates))
+        vf = torch.from_numpy(np.asarray(vlm_feat, dtype=np.float32)).to(self.device)
+        st = torch.from_numpy(np.asarray(state, dtype=np.float32)).to(self.device)
+        if vf.ndim == 1:
+            vf = vf.unsqueeze(0)
+        if st.ndim == 1:
+            st = st.unsqueeze(0)
+
+        cands: List[torch.Tensor] = []
+        if include_zero:
+            cands.append(torch.zeros((1, self.cfg.latent_dim), device=self.device, dtype=torch.float32))
+        if include_actor:
+            z_act, _ = self.actor(vf, st, deterministic=True)
+            cands.append(z_act)
+        rem = max(0, n - len(cands))
+        if rem > 0:
+            if include_actor and len(cands) > 0:
+                center = cands[-1]
+                n_around = rem // 2
+                n_prior = rem - n_around
+                if n_around > 0:
+                    cands.append(
+                        (center + torch.randn((n_around, self.cfg.latent_dim), device=self.device) * candidate_std).clamp(
+                            -self.cfg.noise_clip, self.cfg.noise_clip
+                        )
+                    )
+                if n_prior > 0:
+                    cands.append(
+                        (torch.randn((n_prior, self.cfg.latent_dim), device=self.device) * candidate_std).clamp(
+                            -self.cfg.noise_clip, self.cfg.noise_clip
+                        )
+                    )
+            else:
+                cands.append(
+                    (torch.randn((rem, self.cfg.latent_dim), device=self.device) * candidate_std).clamp(
+                        -self.cfg.noise_clip, self.cfg.noise_clip
+                    )
+                )
+
+        z_all = torch.cat(cands, dim=0)
+        vf_rep = vf.expand(z_all.shape[0], -1)
+        st_rep = st.expand(z_all.shape[0], -1)
+        q1, q2 = self.critic(vf_rep, st_rep, z_all)
+        scores = torch.min(q1, q2).squeeze(-1)
+        l2_w = self.cfg.prior_l2_weight if prior_l2_penalty is None else float(prior_l2_penalty)
+        if l2_w > 0.0:
+            scores = scores - l2_w * z_all.pow(2).mean(dim=-1)
+        best_idx = int(torch.argmax(scores).item())
+        best_z = z_all[best_idx : best_idx + 1]
+        full_noise = expand_latent_noise_to_chunk(
+            best_z,
+            chunk_size=self.cfg.chunk_size,
+            max_action_dim=self.cfg.max_action_dim,
+            steer_horizon=self.cfg.steer_horizon,
+            active_action_dim=self.cfg.active_action_dim,
+        )
+        return best_z.squeeze(0).cpu().numpy().astype(np.float32), full_noise
+
     def update(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         vf = batch["vlm_feat"]
         st = batch["state"]
@@ -452,6 +522,7 @@ def train_feature_dsrl(
     out_dir: Path | str,
     cfg: Optional[DSRLConfig] = None,
     denoising_steps: Optional[int] = 3,
+    advantage_mode: str = "uncond",
 ) -> Dict[str, Any]:
     """Run online VLM-Feature DSRL training against frozen Pi0.5 on single RTX 4090D."""
     cfg = cfg or DSRLConfig(
@@ -491,7 +562,7 @@ def train_feature_dsrl(
             last_metrics: Dict[str, float] = {}
 
             # Precompute initial VLM prefix feature + KV cache ONCE
-            raw_b = adapter.build_raw_batch([obs], ["uncond"])
+            raw_b = adapter.build_raw_batch([obs], [advantage_mode])
             proc_b = adapter.preprocess(raw_b) if adapter.preprocess is not None else raw_b
             cur_feat_t, cur_pad, cur_kv = adapter.encode_vlm_prefix_and_cache(proc_b)
             cur_feat = cur_feat_t[0].cpu().numpy().astype(np.float32)
@@ -538,7 +609,7 @@ def train_feature_dsrl(
                         break
 
                 # Single-pass prefill for next_obs (reused immediately on the next chunk iteration!)
-                raw_next = adapter.build_raw_batch([next_obs], ["uncond"])
+                raw_next = adapter.build_raw_batch([next_obs], [advantage_mode])
                 proc_next = adapter.preprocess(raw_next) if adapter.preprocess is not None else raw_next
                 next_feat_t, next_pad, next_kv = adapter.encode_vlm_prefix_and_cache(proc_next)
                 next_feat = next_feat_t[0].cpu().numpy().astype(np.float32)
