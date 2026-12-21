@@ -30,6 +30,7 @@ def main() -> None:
     parser.add_argument("--advantage-mode", type=str, choices=["positive", "uncond", "negative"], default="uncond")
     parser.add_argument("--run-cond-flip", action="store_true", help="Evaluate positive, uncond, and negative together")
     parser.add_argument("--cfg-scale", type=float, default=1.0)
+    parser.add_argument("--zero-noise", action="store_true", help="Evaluate with deterministic zero initial noise x_1=0")
     parser.add_argument("--perturbation", type=str, default="none")
     parser.add_argument("--init-noise", type=float, default=0.0)
     parser.add_argument("--latency-ms", type=float, default=0.0)
@@ -73,6 +74,7 @@ def main() -> None:
             cfg_scale=args.cfg_scale,
             denoising_steps=args.denoising_steps,
             dsrl_agent=dsrl_agent,
+            zero_noise=args.zero_noise,
             perturbation=args.perturbation,
             init_state_noise_std=args.init_noise,
             latency_ms=args.latency_ms,

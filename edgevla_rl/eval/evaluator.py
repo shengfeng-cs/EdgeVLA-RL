@@ -90,6 +90,7 @@ def evaluate_policy_condition(
     cfg_scale: float = 1.0,
     denoising_steps: Optional[int] = None,
     dsrl_agent: Optional[FeatureDSRLAgent] = None,
+    zero_noise: bool = False,
     perturbation: str = "none",
     init_state_noise_std: float = 0.0,
     latency_ms: float = 0.0,
@@ -136,9 +137,15 @@ def evaluate_policy_condition(
                         )
                         act_t = adapter.denoise_from_cache(pad_m, kv, noise=full_noise, num_steps=denoising_steps)
                         return adapter._postprocess_actions(act_t)[0]
+                    custom_noise = (
+                        torch.zeros((1, adapter.chunk_size, adapter.max_action_dim), device=adapter.device, dtype=torch.float32)
+                        if zero_noise
+                        else None
+                    )
                     chunks, _ = adapter.predict_batch(
                         [o],
                         advantage_mode=advantage_mode,
+                        custom_noise=custom_noise,
                         num_steps=denoising_steps,
                         return_vlm_features=False,
                         cfg_scale=cfg_scale,
@@ -227,6 +234,7 @@ def evaluate_policy_condition(
         "peak_vram_mb": round(float(np.max([r.peak_vram_mb for r in results])), 2),
         "advantage_mode": advantage_mode,
         "cfg_scale": cfg_scale,
+        "zero_noise": zero_noise,
         "perturbation": perturbation,
         "init_state_noise_std": init_state_noise_std,
         "latency_ms": latency_ms,
