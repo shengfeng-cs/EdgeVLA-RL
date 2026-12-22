@@ -1,123 +1,124 @@
 # EdgeVLA-RL
 
+**English** | [简体中文](README_zh.md)
+
 [![Python 3.10-3.12](https://img.shields.io/badge/Python-3.10%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch 2.8 / 2.12](https://img.shields.io/badge/PyTorch-2.8%20%7C%202.12-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![MuJoCo 3.3](https://img.shields.io/badge/MuJoCo-3.3-0F766E)](https://mujoco.org/)
 [![Unit Tests](https://img.shields.io/badge/Unit%20Tests-15%2F15%20Passing-059669)](tests/)
 
-**单卡 RTX 4090D (24 GB) 条件下的流匹配 VLA 后训练（RECAP / RLPD-DSRL）、测试时 Critic 选择（`Q-BoN`）与端侧退化恢复研究代码库**  
-*Single-GPU Post-Training, Test-Time Critic Selection, and Edge-Degraded Recovery for Flow-Matching VLAs*
+**Single-GPU (24 GB) Post-Training, Test-Time Critic Selection (`Q-BoN`), and Edge-Degraded Recovery for Flow-Matching VLAs**
 
-本项目基于 [`EdgeVLA-Bench`](https://github.com/shengfeng-cs/EdgeVLA-Bench) 的 Linux EGL + MuJoCo + LeRobot 0.4.4 运行环境构建，全部实验仅使用开源权重与开源数据集（`lerobot/pi05_base`、`HuggingFaceVLA/libero`、`lerobot/pi05_libero_finetuned`、`lerobot/smolvla_libero`）。在单卡 RTX 4090D (24 GB) 上累计完成 **3,680 局 MuJoCo 闭环仿真**，其中包含 **54 组 / 1,640 局** 固定 `(task_id, seed)` 配对评测（报告 95% Wilson 置信区间与 Holm-Bonferroni 配对置换检验）以及 **2,040 局** 在线强化学习与轨迹采集。
+Built atop the Linux EGL + MuJoCo + LeRobot 0.4.4 stack of [`EdgeVLA-Bench`](https://github.com/shengfeng-cs/EdgeVLA-Bench), this repository studies reinforcement learning post-training (`RECAP`, `RLPD Feature-DSRL`) and inference-time latent selection (`Q-BoN`) for flow-matching Vision-Language-Action models ($\pi_{0.5}$-3.5B and SmolVLA-450M) under single-GPU memory budgets. All experiments use **100% open-source weights and datasets** (`lerobot/pi05_base`, `HuggingFaceVLA/libero`, `lerobot/pi05_libero_finetuned`, `lerobot/smolvla_libero`), totaling **3,680 closed-loop MuJoCo episodes** on a single RTX 4090D (24 GB): **54 matched evaluation groups (1,640 paired episodes)** with 95% Wilson confidence intervals and Holm-Bonferroni paired permutation tests, plus **2,040 online RL and rollout episodes**.
 
 ---
 
-## 主要实验观察
+## Key Empirical Observations
 
-以下结论均基于固定种子配对评测得到（Track A：`libero_spatial` 3 任务 × 10 局 = 30 局/组；Track B / B3：`libero_10` 4 任务 × 8 局 = 32 局/组；SmolVLA：`libero_10` 5 任务 × 6 局 = 30 局/组）：
+All headline comparisons use paired `(task_id, seed)` closed-loop evaluations (Track A: `libero_spatial`, 3 tasks × 10 seeds = 30 eps/group; Track B / B3: `libero_10`, 4 tasks × 8 seeds = 32 eps/group; SmolVLA: `libero_10`, 5 tasks × 6 seeds = 30 eps/group):
 
-| 主题 | 主要观察与量化结果 |
+| Topic | Quantitative Observations |
 |---|---|
-| **1. 零噪声混杂因子与初始噪声尺度敏感性** | 在 5-shot 冷启动 $\pi_{0.5}$ (`K=10`) 上，仅将推理初始噪声 $x_1$ 从 $\mathcal{N}(0, I)$ 置为 $x_1 = 0$（无需任何训练），闭环成功率即由 `33.3%` (10/30) 升至 `73.3%` (22/30，ΔSR `+40.0%`，`p_Holm = 0.0258`)，轨迹 Jerk 降低 `52.3%`（`0.2255 → 0.1075`）。在 `K=3` 下扫描初始噪声标准差 $\sigma \in \{1.00, 0.75, 0.50, 0.25, 0.00\}$ 呈现非单调变化（`46.7% → 66.7% → 56.7% → 83.3% → 63.3%`），说明潜空间 RL 评测必须包含 $x_1 = 0$ 与调优 $\sigma$ 对照组。 |
-| **2. 35 维潜空间 SAC 熵回传问题与 RLPD 稳定化** | 在 35 维（`5 × 7`）潜噪声空间中使用默认 `backup_entropy=True` 的 SAC 时，每步熵奖励叠加使 Critic 估值发散至 `213.1`（远高于 `[0, 1]` 真实回报），削弱早停激励，最终相对 $x_1 = 0$ 增益为 `+0.0%`。改用 RLPD 配置（`backup_entropy=False`、终局缩放回报 `+10 / -2 / -0.1`、$\alpha \le 0.02$）后，Critic 稳定在 `[2.8, 8.6]`，单卡约 31 分钟训练（额外显存约 `+9 MB`）使 `K=3` 闭环成功率达到 `76.7%`（23/30，较 `randn` `+30.0%`，较 $x_1 = 0$ `+13.3%`）。 |
-| **3. 测试时 Critic 选择（`Q-BoN`, `N=64`）** | 复用单次前向得到的 VLM 特征与 KV Cache（不增加 VLM 前向与 ODE 去噪次数，单步批量打分开销约 `+0.2 ms`，显存 `+9 MB`），在 Track A (`K=3`) 上达到 `86.7%`（26/30，95% CI `[70.3%, 94.7%]`）。在全部 3 组独立设置（Track A `K=3`、Hybrid `RECAP+DSRL`、Track B3 `FP8+K=1`）中，`Q-BoN (N=64)` 均高于对应的蒸馏 SAC Actor（增幅 `+3.2% ~ +10.0%`）。 |
-| **4. 潜空间策略的 ODE 步数耦合性** | 在 `K=3` 下训练得到的 `Feature-DSRL v2` 检查点在匹配步数 `K=3` 下为 `76.7%`，但直接用于 `K=10` 去噪时降至 `53.3%`（`-23.4%`）。潜空间噪声映射与离散 ODE 积分步数紧密耦合，训练与部署需保持步数一致。 |
-| **5. 端侧量化、单步去噪与延迟注入场景** | 在 `libero_10` 视觉+几何组合 OOD（`heavy` 图像扰动 + `init_state_noise_std=0.03`）下：<br>· **B1 (`BF16 K=3`, `6.78 GB`)**：`Feature-DSRL v2` 达到 `62.5%`（20/32，步数 `-9.2%`），对比 `randn` 与 $x_1 = 0$ 均为 `59.4%`。<br>· **B1-Orin160（零样本叠加 `160ms` 延迟与 `async_rtc`）**：`Feature-DSRL v2` 为 `56.2%`（18/32，Jerk `0.0269`，`-21.1%`），高于两个基线的 `50.0%`。<br>· **B3（原生 Ada FP8 + 单步 `K=1`，峰值显存 `4.34 GB`，较 BF16 降 `36%`）**：`DSRL + Q-BoN (N=64)` 达到 `68.8%`（22/32），高于同条件 `randn`（`62.5%`）、$x_1 = 0$（`65.6%`）以及未压缩 `BF16 K=3` 基线（`59.4%`）。 |
-| **6. 单卡 RECAP 训练稳定性、CFG 引导与 Filtered-BC 对比** | 未均衡的 RECAP 因超时失败轨迹长度约为成功轨迹的 3 倍且任务 0 阈值为负（`-0.089`），训练后退化至 `13.3%–16.7%`。引入非负阈值 `min_threshold=0.0`、`(task, advantage)` 50/50 均衡采样与热启动后，`RECAP-v2` 恢复至 `70.0%`（`x_1=0`，无条件模式 Jerk `0.0701`），高于在 `x_1=0` 下受噪声自采数据影响而下降的 `Filtered-BC`（`60.0%`）。CFG 扫描显示 $\beta = 1.25$ 可在保持 `70.0%` 成功率的同时通过 Condition-Flip 检验（`+6.7%`）；$\beta = 2.0$ 进一步放大正负条件差异至 `+20.0%`（显存约 `14.5 GB`）。 |
-| **7. 轻量模型（`SmolVLA-450M`）与冻结视觉边界** | 在 `SmolVLA-450M`（峰值显存约 `901 MB`）上，$x_1 = 0$ 可将 `K=1` 轨迹 Jerk 降低 `56.5%`（`0.1385 → 0.0602`）；在 `heavy` 视觉扰动下，冻结视觉主干的 DSRL 停留在 `56.7%`（与 $x_1 = 0$ 持平）。跨架构 `Pi0.5 → SmolVLA` 接管实验中，全解冻 ViT+VLM+Expert 的 RECAP 在原生 $\beta = 1.0$ 下通过 Condition-Flip（`50.0% vs 43.3%`, `+6.7%`）并将 Jerk 降低 `70.5%`（`0.0431`），同时日志表明纯空间末端停滞规则仅触发了 `0.66%`（`322 / 48,684`）帧，说明视觉 OOD 接管更依赖价值估计信号（$V_\phi$ 在 SmolVLA 特征上的 `terminal_roc_auc = 1.0000`）。 |
+| **1. Zero-Noise Confounder & Initial Noise-Scale Sensitivity** | On 5-shot cold-start $\pi_{0.5}$ (`K=10`), replacing default Gaussian initial noise $x_1 \sim \mathcal{N}(0, I)$ with deterministic $x_1 = 0$ (no additional training) increases closed-loop SR from `33.3%` (10/30) to `73.3%` (22/30, ΔSR `+40.0%`, `p_Holm = 0.0258`) and reduces trajectory Jerk by `52.3%` (`0.2255 → 0.1075`). Sweeping $\sigma \in \{1.00, 0.75, 0.50, 0.25, 0.00\}$ at `K=3` yields a non-monotonic response (`46.7% → 66.7% → 56.7% → 83.3% → 63.3%`), indicating that latent-space RL benchmarks should always include $x_1 = 0$ and tuned-$\sigma$ baselines. |
+| **2. 35-D Latent SAC Entropy-Backup Divergence & RLPD Stabilization** | Applying default SAC (`backup_entropy=True`) in a 35-D (`5 × 7`) latent noise space accumulates per-step entropy bonuses that push critic $Q$ to `213.1` (far above true `[0, 1]` returns), weakening early-completion incentives and netting `+0.0%` over $x_1 = 0$. Switching to RLPD (`backup_entropy=False`, scaled rewards `+10 / -2 / -0.1`, $\alpha \le 0.02$) keeps $Q \in [2.8, 8.6]$, achieving `76.7%` (23/30; `+30.0%` vs `randn`, `+13.3%` vs $x_1 = 0$) at `K=3` in ~31 min with `+9 MB` VRAM overhead. |
+| **3. Test-Time Critic Selection (`Q-BoN`, `N=64`)** | Reusing the single-pass VLM embedding and KV cache (0 extra VLM passes, 0 extra ODE denoising passes, ~`+0.2 ms` batched critic scoring, `+9 MB` VRAM), `Q-BoN (N=64)` reaches `86.7%` (26/30, 95% CI `[70.3%, 94.7%]`) on Track A (`K=3`). Across all 3 independent settings (Track A `K=3`, Hybrid `RECAP+DSRL`, Track B3 `FP8+K=1`), `Q-BoN (N=64)` consistently outperforms the corresponding distilled SAC actor (`+3.2%` to `+10.0%`). |
+| **4. ODE-Step Coupling in Latent Steering** | The same `Feature-DSRL v2` checkpoint reaches `76.7%` under its trained `K=3` Euler ODE map, but drops to `53.3%` (`-23.4%`) when evaluated at mismatched `K=10`. Latent noise steering policies are coupled to the discrete ODE integrator and should match $K$ across training and deployment. |
+| **5. Edge Quantization, Single-Step Denoising, and Latency Injection** | On `libero_10` under combined visual + geometric OOD (`heavy` image corruption + `init_state_noise_std=0.03`):<br>· **B1 (`BF16 K=3`, `6.78 GB`)**: `Feature-DSRL v2` achieves `62.5%` (20/32, `-9.2%` success steps) vs `59.4%` for both `randn` and $x_1 = 0$.<br>· **B1-Orin160 (zero-shot `160ms` latency + `async_rtc`)**: `Feature-DSRL v2` reaches `56.2%` (18/32, Jerk `0.0269`, `-21.1%`) vs `50.0%` for both baselines.<br>· **B3 (Native Ada FP8 + `K=1`, `4.34 GB`, `-36%` VRAM)**: `DSRL + Q-BoN (N=64)` reaches `68.8%` (22/32), outperforming same-setting `randn` (`62.5%`), $x_1 = 0$ (`65.6%`), and the uncompressed `BF16 K=3` baseline (`59.4%`). |
+| **6. Single-GPU RECAP Stability, CFG Sweep, and Filtered-BC Comparison** | Unbalanced RECAP degrades to `13.3%–16.7%` due to ~3× longer failure episodes and a negative Task-0 threshold (`-0.089`). Enforcing `min_threshold=0.0`, `(task, advantage)` 50/50 stratified sampling, and warm-starting (`RECAP-v2`) restores `70.0%` SR (`x_1=0`, unconditional Jerk `0.0701`), above `Filtered-BC` (`60.0%` under `x_1=0`, degraded by noisy self-rollouts). Sweeping CFG $\beta$ shows $\beta = 1.25$ passes Condition-Flip (`+6.7%`) while retaining `70.0%` SR; $\beta = 2.0$ widens the Condition-Flip margin to `+20.0%` (`14.5 GB` VRAM). |
+| **7. Lightweight Model (`SmolVLA-450M`) & Frozen-Vision Boundary** | On `SmolVLA-450M` (`~901 MB` peak VRAM), $x_1 = 0$ reduces `K=1` trajectory Jerk by `56.5%` (`0.1385 → 0.0602`); under `heavy` visual perturbation, frozen-backbone DSRL plateaus at `56.7%` (matching $x_1 = 0$). In cross-architecture `Pi0.5 → SmolVLA` teacher intervention, unfreezing ViT+VLM+Expert for RECAP passes native $\beta = 1.0$ Condition-Flip (`50.0%` vs `43.3%`, `+6.7%`) and lowers Jerk by `70.5%` (`0.0431`), while spatial EEF-stall detection triggered on only `0.66%` (`322 / 48,684`) of frames—indicating that visual OOD intervention requires value-based signals ($V_\phi$ `terminal_roc_auc = 1.0000` on SmolVLA features). |
 
 ---
 
-## 实验结果与可视化
+## Results & Visualizations
 
-### 1. 初始噪声尺度扫描与测试时 `Q-BoN` 对比（Track A, `K=3`）
+### 1. Initial Noise-Scale Sensitivity & Test-Time `Q-BoN` (Track A, `K=3`)
 ![Flow-Matching Noise-Temperature Sensitivity and Track A Comparison](docs/assets/fig_01_noise_temp_and_qbon.png)
 
 ![Track A Paired Replay: Base K=3 randn vs Test-Time Q-BoN N=64](docs/assets/demo_01_track_a_qbon_vs_base.gif)
 
-### 2. RLPD 熵回传消融与 `Q-BoN (N=64)` 跨设置对比
+### 2. RLPD Entropy-Backup Ablation & `Q-BoN (N=64)` Across Settings
 ![RLPD Entropy-Backup Ablation and Q-BoN Comparison across Settings](docs/assets/fig_02_rlpd_fix_and_qbon_universality.png)
 
-### 3. 端侧压缩（`FP8 + K=1`）、延迟注入（`160ms async_rtc`）与轻量模型退化恢复
+### 3. Edge Compression (`FP8 + K=1`), Latency Injection (`160ms async_rtc`), and Lightweight Model Boundaries
 ![Track B Edge-Degraded Recovery across Pi0.5 and SmolVLA](docs/assets/fig_03_track_b_edge_recovery.png)
 
 ![Track B3 Native FP8 K=1 Heavy+Geom OOD Paired Replay](docs/assets/demo_02_track_b3_fp8_k1_qbon.gif)
 
-### 4. RECAP-v2 的 CFG 引导系数扫描与 Condition-Flip 检验
+### 4. RECAP-v2 CFG Guidance Sweep & Condition-Flip Checks
 ![RECAP-v2 CFG Guidance Sweep and Condition-Flip Sanity Checks](docs/assets/fig_04_recap_cfg_and_condflip.png)
 
-> 完整实验配置、全部 54 组 95% Wilson CI 统计表与逐任务拆解见技术报告：[`docs/EDGE_VLA_RL_REPORT.md`](docs/EDGE_VLA_RL_REPORT.md)。
+> For full experimental setups, all 54 evaluation groups with 95% Wilson CIs, and per-task breakdowns, see the technical report: [`docs/EDGE_VLA_RL_REPORT.md`](docs/EDGE_VLA_RL_REPORT.md).
 
 ---
 
-## 实验范围与局限性
+## Scope & Limitations
 
-为便于客观看待上述结果，以下列出当前实验的边界条件：
+To interpret these results accurately, note the following experimental boundaries:
 
-1. **样本规模与统计显著性**：受限于单卡仿真时长，配对评测规模为每组 `30` 局（`libero_spatial` 3 任务 × 10 种子）或 `32` 局（`libero_10` 4 任务 × 8 种子）。大幅变化（如 `K=10` 下 `randn` 与 $x_1=0$ 的 `+40.0%` 差异，`p_Holm = 0.0258`）在多重检验校正后显著；而 `+3.1% ~ +10.0%` 的中等增幅在当前样本量下 95% Wilson 置信区间存在重叠，建议作为方向性实证参考，而非跨套件普适定论。
-2. **任务覆盖面**：实验集中在 `libero_spatial`（3 个 5-shot 冷启动任务）与 `libero_10`（4–5 个长时域任务），尚未在完整 LIBERO 40 任务套件或其他仿真器/具身平台上验证。
-3. **仿真假设与真机差距**：160ms 延迟与 `async_rtc` 调度基于 MuJoCo 闭环仿真器实现，视觉与几何扰动均为合成退化，未包含真实相机的光学畸变、执行器非线性与物理接触延迟。
-4. **已知失败与边界条件**：代码与报告保留了标准 SAC 熵回传 Q 估值发散、非均衡 RECAP 失败帧稀释、潜空间策略跨 ODE 步数不兼容、冻结视觉编码器在重度图像退化下的上限，以及纯末端停滞检测在视觉 OOD 中触发率过低（`0.66%`）等负面结果。
+1. **Sample Size & Statistical Power**: Under single-GPU simulation budgets, matched evaluations use `30` episodes/group (`libero_spatial`, 3 tasks × 10 seeds) or `32` episodes/group (`libero_10`, 4 tasks × 8 seeds). Large effects (e.g., `K=10` `randn` vs. $x_1 = 0$, `+40.0%`, `p_Holm = 0.0258`) are statistically significant after multiple-testing correction, whereas moderate `+3.1%` to `+10.0%` gains have overlapping 95% Wilson intervals at `n = 30–32` and should be interpreted as directional evidence rather than conclusive proof across benchmarks.
+2. **Task Subset Coverage**: Experiments target 3 low-shot cold-start tasks in `libero_spatial` and 4–5 long-horizon tasks in `libero_10`; generalization to the full 40-task LIBERO suite or other embodiments remains to be evaluated.
+3. **Simulation vs. Real-World Gap**: The `160ms` edge latency, `async_rtc` scheduler, visual corruption, and geometric state noise are simulated in MuJoCo and do not capture physical camera optics, actuator nonlinearities, or hardware contact dynamics.
+4. **Documented Failure Modes**: The codebase and report retain negative and boundary results, including 35-D SAC entropy-backup Q-divergence, unbalanced RECAP collapse from failure-length dilution, ODE-step coupling (`K=3→10` drop of `-23.4%`), frozen-vision ceilings under heavy visual corruption, and low spatial stall-trigger rates (`0.66%`) under visual OOD.
 
 ---
 
-## 代码结构
+## Repository Structure
 
 ```text
 edgevla_rl/
-├── runtime_env.py          # 缓存路径隔离、复用 sibling EdgeVLA-Bench HF 缓存及镜像环境变量配置
+├── runtime_env.py          # Cache isolation, sibling EdgeVLA-Bench HF cache reuse, mirror env setup
 ├── envs/
-│   ├── libero_env.py       # 跨平台 EGL/GLFW 封装，支持重度视觉扰动与几何 init_state_noise_std OOD
-│   └── parallel_sampler.py # 4-worker spawn 安全 MuJoCo EGL 并行采样与跨架构 Teacher 接管
+│   ├── libero_env.py       # Cross-platform EGL/GLFW wrapper with heavy visual & geometric OOD perturbations
+│   └── parallel_sampler.py # 4-worker spawn-safe MuJoCo EGL rollout collector & cross-arch teacher intervention
 ├── data/
-│   ├── open_source_demos.py# 基于 PyArrow 按需拉取 HuggingFaceVLA/libero 演示与 q01/q99 统计量
-│   ├── returns.py          # 归一化回报、201-bin HL-Gauss、N-step 优势估计与非负阈值二值化
-│   ├── schema.py           # Parquet + JPEG (q=92) + float16 VLM 缓存特征存储契约
-│   └── dataset.py          # Episode 级防泄漏划分与 RECAP (task, advantage) 均衡采样数据集
+│   ├── open_source_demos.py# Selective PyArrow streaming of HuggingFaceVLA/libero demos & q01/q99 stats
+│   ├── returns.py          # Normalized returns, 201-bin HL-Gauss, N-step advantages & non-negative thresholding
+│   ├── schema.py           # Parquet + JPEG (q=92) + float16 cached VLM feature storage contract
+│   └── dataset.py          # Episode-level leakage-free splits & RECAP (task, advantage) balanced sampler
 ├── models/
-│   ├── lora.py             # 独立 LoRA 实现（支持 vlm_lora_plus_expert、全参数及热启动复用）
-│   ├── pi05_adapter.py     # Pi0.5 / SmolVLA 统一单遍特征与 KV Cache 接口、CUDA Graph 安全 CFG 与 FP8
-│   └── value_net.py        # 平衡投影 201-bin 分布价值网络 V_phi 与 Gate 3 (Spearman / ROC-AUC) 验证
+│   ├── lora.py             # Dependency-free LoRA (vlm_lora_plus_expert, full weights, warm-start reuse)
+│   ├── pi05_adapter.py     # Unified single-pass VLM feature/KV-cache adapter for Pi0.5 & SmolVLA, CFG, FP8
+│   └── value_net.py        # Balanced-projection 201-bin distributional value network V_phi & Gate 3 diagnostics
 ├── algos/
-│   ├── recap.py            # 8-bit AdamW + 梯度检查点 + WeightedRandomSampler 均衡 RECAP / Filtered-BC
-│   └── feature_dsrl.py     # RLPD (backup_entropy=False) 35 维 SAC 与测试时 Critic Q-BoN 选择
+│   ├── recap.py            # 8-bit AdamW + gradient checkpointing + balanced RECAP / Filtered-BC trainer
+│   └── feature_dsrl.py     # RLPD (backup_entropy=False) 35-D SAC & test-time Twin-Critic Q-BoN selector
 └── eval/
-    ├── evaluator.py        # 固定种子配对评测、噪声尺度 σ 扫描、Q-BoN 与 Orin 延迟 async_rtc 调度集成
-    └── stats.py            # 95% Wilson CI、精确/蒙特卡洛配对置换检验、Holm 校正与 Condition-Flip 检验
+    ├── evaluator.py        # Paired fixed-seed evaluation, noise-scale σ sweeps, Q-BoN & Orin async_rtc latency
+    └── stats.py            # 95% Wilson CI, exact/MC paired permutation tests, Holm correction & Condition-Flip
 ```
 
 ---
 
-## 复现流程（单卡 RTX 4090D · 开源权重与数据）
+## Reproduction (Single RTX 4090D · Open-Source Weights & Data)
 
 ```bash
-# 0. 环境初始化（默认检测并复用同级目录 EdgeVLA-Bench 的虚拟环境与 HF 缓存）
+# 0. Environment setup (reuses sibling EdgeVLA-Bench venv & HF cache if present)
 bash scripts/setup_4090d.sh
-pytest -v tests   # 15/15 单元测试
+pytest -v tests   # 15/15 unit tests
 
-# 1. Stage 0: 验证 4-worker Linux EGL 并发无死锁
+# 1. Stage 0: Verify deadlock-free 4-worker Linux EGL parallelism
 python scripts/stage0_egl_smoke.py --suite libero_spatial --task-id 0 --workers 1 4 --episodes 4
 
-# 2. Track A 5-shot 冷启动 SFT (HuggingFaceVLA/libero + lerobot/pi05_base)
+# 2. Track A 5-shot cold-start SFT (HuggingFaceVLA/libero + lerobot/pi05_base)
 bash scripts/run_track_a_stage1b_4090d.sh
 
-# 3. Track A 后训练与配对评测 (Rollout -> V_phi -> RECAP-v2 / RLPD DSRL v2 -> 双基线评测)
+# 3. Track A post-training & paired evaluation (Rollouts -> V_phi -> RECAP-v2 / RLPD DSRL v2)
 bash scripts/run_track_a_overnight_4090d.sh
 bash scripts/run_track_a_v2_4090d.sh
 
-# 4. Track B 端侧退化恢复 (B2-a SmolVLA K=1 + B2-b SmolVLA Heavy + B1 Pi0.5 OOD + Orin 160ms)
+# 4. Track B edge-degraded recovery (B2-a SmolVLA K=1 + B2-b SmolVLA Heavy + B1 Pi0.5 OOD + Orin 160ms)
 bash scripts/run_track_b_4090d.sh
 
-# 5. Track C 扩展消融 (噪声温度 σ 扫描 + Q-BoN + CFG 扫描 + B3 FP8 K=1 + 跨架构接管)
+# 5. Track C ablations (noise-scale σ sweep + Q-BoN + CFG sweep + B3 FP8 K=1 + cross-arch intervention)
 bash scripts/run_overnight_frontier_4090d.sh
 
-# 6. 由本地实验日志 JSON/JSONL 重绘全部 4 张图表与 2 组对比 GIF
+# 6. Regenerate all 4 figures & 2 comparison GIFs from archived local JSON/JSONL logs
 python scripts/generate_report_assets.py
 ```
 
 ---
 
-## 相关项目
+## Related Repositories
 
-- **[EdgeVLA-Bench](https://github.com/shengfeng-cs/EdgeVLA-Bench)**：面向端侧硬件部署的跨范式 VLA Roofline 建模、混合量化、推理加速与 1,534 局闭环评测框架。
-- **[RoboWindow](https://github.com/shengfeng-cs/RoboWindow)**：面向机器人模仿学习的 DROID 多模态训练窗口异常传播与数据质量分析工具。
+- **[EdgeVLA-Bench](https://github.com/shengfeng-cs/EdgeVLA-Bench)**: Cross-paradigm VLA Roofline modeling, module-level mixed-precision quantization, fused-backend profiling, and 1,534-episode MuJoCo edge-deployment benchmark.
+- **[RoboWindow](https://github.com/shengfeng-cs/RoboWindow)**: Multimodal training-window anomaly propagation and data quality analysis on DROID for robot imitation learning.
